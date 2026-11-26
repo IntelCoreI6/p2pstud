@@ -47,6 +47,7 @@
 | 2026-11-13 | **Public Safety Iteration 4 (v0.1.55)**: Community Quarantine Enforcement, Threat Reporting Reasons & Early Warning Badges, Backend Execution Locks, and Anti-Masquerading Binary Magic-Byte Detection | Public Safety |
 | 2026-11-13 | **Public Safety Iteration 5 (v0.1.56)**: Threat Details Inspector Modal, BLAKE3 Poison/Corruption Guard & Mobile Hotspot Auto-Throttling | Public Safety |
 | 2026-11-25 | **Public Safety Iteration 6 (v0.1.57)**: Lossless JPEG/PNG EXIF & Metadata Stripping, Local Blocklist Management UI & Secret/Username Diagnostic Log Scrubbing | Public Safety |
+| 2026-11-26 | **Public Safety Iteration 7 (v0.1.58)**: ZIP Bomb & Compression-Ratio Guards, Strict CSP Directives (`object-src`/`form-action`/`frame-ancestors`), Backup Restore Size Bounds & Sync Rate-Limiter Tests | Public Safety |
 
 ---
 

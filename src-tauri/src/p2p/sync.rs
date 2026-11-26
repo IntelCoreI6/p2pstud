@@ -986,4 +986,23 @@ mod tests {
         let local_name = local_blob.name.unwrap();
         assert!(local_name.starts_with("notes (") && local_name.ends_with(").pdf"));
     }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_blocks_burst() {
+        let peer_a = SecretKey::generate().public();
+        let peer_b = SecretKey::generate().public();
+
+        // First 40 streams from peer_a within the 10s window are allowed
+        for i in 0..40 {
+            assert!(
+                check_peer_sync_rate_limit(peer_a),
+                "Stream {i} should be allowed within burst limit"
+            );
+        }
+        // 41st stream from peer_a is throttled
+        assert!(!check_peer_sync_rate_limit(peer_a));
+
+        // Independent peer_b is not affected
+        assert!(check_peer_sync_rate_limit(peer_b));
+    }
 }

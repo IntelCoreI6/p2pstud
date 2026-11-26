@@ -1645,6 +1645,38 @@ pub async fn pick_zip_dialog() -> Result<Option<SelectedFileInfo>, String> {
     }
 }
 
+const MAX_ZIP_ENTRIES: usize = 10_000;
+const MAX_ZIP_ENTRY_SIZE: u64 = 500 * 1024 * 1024; // 500 MB limit per entry
+const MAX_TOTAL_UNCOMPRESSED: u64 = 5 * 1024 * 1024 * 1024; // 5 GB total limit
+const MAX_ZIP_RATIO: u64 = 100;
+
+/// Validate ZIP archive entry counts, sizes, and compression ratio against zip-bomb attacks.
+fn validate_zip_entry_bounds(
+    total_entries: usize,
+    entry_size: u64,
+    compressed_size: u64,
+    running_total: u64,
+) -> Result<u64, String> {
+    if total_entries > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP archive exceeds maximum entry count ({total_entries} > {MAX_ZIP_ENTRIES})"
+        ));
+    }
+    if entry_size > MAX_ZIP_ENTRY_SIZE {
+        return Err("ZIP entry exceeds safe decompression limit (zip bomb protection)".to_string());
+    }
+    if entry_size > 10 * 1024 * 1024
+        && (compressed_size == 0 || entry_size / compressed_size > MAX_ZIP_RATIO)
+    {
+        return Err("ZIP entry has suspicious compression ratio (zip bomb protection)".to_string());
+    }
+    let next_total = running_total.saturating_add(entry_size);
+    if next_total > MAX_TOTAL_UNCOMPRESSED {
+        return Err("ZIP archive exceeds total safe decompression limit (zip bomb protection)".to_string());
+    }
+    Ok(next_total)
+}
+
 /// Generic helper to unpack and import any seekable ZIP archive into Iroh store & SQLite.
 async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
     mut archive: zip::ZipArchive<R>,
@@ -1673,18 +1705,29 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
         None => None,
     };
 
-    const MAX_ZIP_ENTRY_SIZE: u64 = 500 * 1024 * 1024; // 500 MB limit per entry
-    const MAX_TOTAL_UNCOMPRESSED: u64 = 5 * 1024 * 1024 * 1024; // 5 GB total limit
-
     let total_entries = archive.len();
+    if total_entries > MAX_ZIP_ENTRIES {
+        summary.errors.push(format!(
+            "ZIP archive exceeds maximum entry count ({total_entries} > {MAX_ZIP_ENTRIES})"
+        ));
+        return Ok(summary);
+    }
+
     let mut total_uncompressed_bytes: u64 = 0;
     for idx in 0..total_entries {
         if let Ok(entry) = archive.by_index(idx) {
             if !entry.is_dir() {
-                total_uncompressed_bytes += entry.size();
-                if entry.size() > MAX_ZIP_ENTRY_SIZE || total_uncompressed_bytes > MAX_TOTAL_UNCOMPRESSED {
-                    summary.errors.push("ZIP archive exceeds safe decompression limit (zip bomb protection)".to_string());
-                    return Ok(summary);
+                match validate_zip_entry_bounds(
+                    total_entries,
+                    entry.size(),
+                    entry.compressed_size(),
+                    total_uncompressed_bytes,
+                ) {
+                    Ok(next_total) => total_uncompressed_bytes = next_total,
+                    Err(msg) => {
+                        summary.errors.push(msg);
+                        return Ok(summary);
+                    }
                 }
             }
         }
@@ -1716,6 +1759,8 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
             error: None,
         },
     );
+
+    let mut actual_total_extracted: u64 = 0;
 
     for i in 0..total_entries {
         let mut file = match archive.by_index(i) {
@@ -1775,13 +1820,28 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
             let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, parent);
         }
 
-        // Bounded read using std::io::Read::take to defend against deceptive uncompressed headers
+        // Bounded read using std::io::Read::take(+1) to detect spoofed central-directory headers
         use std::io::Read;
         let mut file_bytes = Vec::with_capacity((file.size().min(16 * 1024 * 1024)) as usize);
-        if let Err(e) = (&mut file).take(MAX_ZIP_ENTRY_SIZE).read_to_end(&mut file_bytes) {
+        if let Err(e) = (&mut file).take(MAX_ZIP_ENTRY_SIZE + 1).read_to_end(&mut file_bytes) {
             summary.errors.push(format!("Failed reading bytes for entry '{sanitized_path}': {e}"));
             continue;
         }
+        if file_bytes.len() as u64 > MAX_ZIP_ENTRY_SIZE {
+            summary.errors.push(format!("Entry '{sanitized_path}' exceeded {MAX_ZIP_ENTRY_SIZE} byte limit during decompression (zip bomb protection)"));
+            break;
+        }
+        actual_total_extracted = actual_total_extracted.saturating_add(file_bytes.len() as u64);
+        if actual_total_extracted > MAX_TOTAL_UNCOMPRESSED {
+            summary.errors.push("ZIP archive exceeded total decompression ceiling during extraction".to_string());
+            break;
+        }
+
+        // Privacy guard: strip EXIF/GPS/text metadata from extracted images
+        let file_bytes = crate::storage::metadata_stripper::strip_metadata_if_image(
+            std::path::Path::new(&sanitized_path),
+            &file_bytes,
+        );
 
         let size_bytes = file_bytes.len() as u64;
 
@@ -2450,5 +2510,23 @@ mod tests {
         // Legitimate plain text
         let real_text = b"Hello world! This is my lecture notes.";
         assert!(!is_executable_masquerading_as_doc(Path::new("notes.txt"), real_text));
+    }
+
+    #[test]
+    fn test_zip_bomb_guards() {
+        // Normal entry succeeds
+        assert_eq!(validate_zip_entry_bounds(10, 1024 * 1024, 512 * 1024, 0).unwrap(), 1024 * 1024);
+
+        // Excessive entry count rejected
+        assert!(validate_zip_entry_bounds(MAX_ZIP_ENTRIES + 1, 100, 50, 0).is_err());
+
+        // Single entry > 500 MB rejected
+        assert!(validate_zip_entry_bounds(1, MAX_ZIP_ENTRY_SIZE + 1, 1024, 0).is_err());
+
+        // Suspicious > 100:1 compression ratio on > 10 MB entry rejected
+        assert!(validate_zip_entry_bounds(1, 200 * 1024 * 1024, 1024, 0).is_err());
+
+        // Total uncompressed overflow / > 5 GB rejected
+        assert!(validate_zip_entry_bounds(2, 100 * 1024 * 1024, 50 * 1024 * 1024, MAX_TOTAL_UNCOMPRESSED).is_err());
     }
 }

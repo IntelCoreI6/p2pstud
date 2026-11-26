@@ -171,7 +171,10 @@ pub async fn restore_app_backup(
     let mut db_bytes: Option<Vec<u8>> = None;
     let mut key_bytes: Option<Vec<u8>> = None;
 
-    for i in 0..archive.len() {
+    const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
+    const MAX_BACKUP_KEY_BYTES: u64 = 64 * 1024; // 64 KB
+
+    for i in 0..archive.len().min(100) {
         let mut entry = archive.by_index(i).map_err(|e| format!("Corrupt entry {i}: {e}"))?;
         let entry_name = match entry.name() {
             Ok(n) => n.to_string(),
@@ -181,11 +184,23 @@ pub async fn restore_app_backup(
         if entry_name == "p2pstud.db" {
             found_db = true;
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| format!("Failed reading p2pstud.db: {e}"))?;
+            (&mut entry)
+                .take(MAX_BACKUP_DB_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed reading p2pstud.db: {e}"))?;
+            if buf.len() as u64 > MAX_BACKUP_DB_BYTES {
+                return Err("Backup archive 'p2pstud.db' exceeds maximum safe size (512 MB)".to_string());
+            }
             db_bytes = Some(buf);
         } else if entry_name == "iroh_secret.key" {
             let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| format!("Failed reading iroh_secret.key: {e}"))?;
+            (&mut entry)
+                .take(MAX_BACKUP_KEY_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed reading iroh_secret.key: {e}"))?;
+            if buf.len() as u64 > MAX_BACKUP_KEY_BYTES {
+                return Err("Backup archive 'iroh_secret.key' exceeds maximum safe size".to_string());
+            }
             key_bytes = Some(buf);
         }
     }
