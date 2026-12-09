@@ -1,10 +1,11 @@
 # Comprehensive Security, Architecture & Protocol Audit Prompt
 ## Project: `p2pstud` — P2P Cooperative Campus Workspace
 
-> **Purpose:** This document provides the complete, authoritative audit prompt and methodology for conducting an exhaustive, adversarial, and architectural security audit of the `p2pstud` codebase.
-> It is designed to be executed by senior security researchers, red teams, or advanced autonomous reasoning models (e.g., Claude 3.7 Sonnet / Opus, GPT-4.5 / o3, Gemini 1.5 Pro).
+> **Purpose:** This document provides the authoritative audit prompt and methodology for conducting an adversarial security and architectural audit of the `p2pstud` codebase (baseline: **v0.1.58**).
 >
-> **Scope:** Full-stack audit across Rust backend (`src-tauri/`), Tauri v2 host boundary (`tauri.conf.json`, IPC commands), React frontend (`src/`), embedded Iroh P2P protocol, SQLite/Redb storage engines, campus stealth/IDS evasion, auto-updater supply chain, and the proposed KU Leuven ticket authentication specification (`docs/KULEUVEN_AUTH_SPEC.md`).
+> **Scope:** Full-stack audit across Rust backend (`src-tauri/`), Tauri v2 host boundary (`tauri.conf.json`, `capabilities/default.json`, IPC commands), React frontend (`src/`), embedded Iroh 1.4 P2P protocol, SQLite/Redb storage engines, campus stealth/IDS evasion, auto-updater supply chain, and the deferred KU Leuven ticket authentication specification (`docs/KULEUVEN_AUTH_SPEC.md`).
+>
+> **Context Exclusions:** Do NOT read `Cargo.lock`, `package-lock.json`, `target/`, `node_modules/`, or `docs/archive/` unless explicitly requested.
 
 ---
 
@@ -23,10 +24,11 @@ It embeds **Iroh** (QUIC transport, BLAKE3 content-addressed blob storage, TLS 4
 
 ### Crucial Historical & Operational Realities:
 1. **University IDS Triggers (Prior Incident v0.1.21):** The project previously triggered an enterprise Intrusion Detection System (IDS / Palo Alto / Suricata) alert on campus networks (`Type: malware: BitTorrent distribution and connections to malware IPs`). The root causes were an outbound diagnostic UDP probe to port `12345` (the NetBus trojan port) and Iroh's default UPnP SSDP multicast packets (`239.255.255.250:1900`) and NAT-PMP broadcasts (`224.0.0.1:5351`), which firewalls classified as unauthorized P2P/BitTorrent activity.
-2. **Campus Wi-Fi Isolation:** Eduroam drops peer-to-peer UDP broadcasts (mDNS, SSDP) and symmetric NAT prevents direct UDP hole punching, requiring automated HTTPS rendezvous (`ntfy.sh` over port 443) and encrypted QUIC relay fallbacks over TLS port 443 (`iroh-relay`).
-3. **Decentralized Authentication Spec (`docs/KULEUVEN_AUTH_SPEC.md`):** A proposed capability ticket authentication system using Ed25519-signed tickets issued via institutional student email OTP (`@student.kuleuven.be`) to eliminate the "Discord/WhatsApp leak" vulnerability of shared network passphrases.
-4. **Host-to-Play Cooperative Cache:** Nodes share unpinned course materials up to an 80% quota target, with automatic LRU eviction at 90%, dwell time guards, sole-seed protection, and 86% quorum-based community deletion voting.
-5. **In-Place Auto-Updating:** A detached PowerShell execution pipeline that downloads release assets from GitHub and silently invokes NSIS with `/S` while terminating the running process.
+2. **Campus Wi-Fi Isolation:** Eduroam drops peer-to-peer UDP broadcasts (mDNS, SSDP) and symmetric NAT prevents direct UDP hole punching, requiring automated HTTPS rendezvous over port 443 and encrypted QUIC relay fallbacks over TLS port 443 (`euc1-1.relay.n0.iroh.link`).
+3. **Public Safety Baseline (v0.1.51–v0.1.58):** Least-privilege Tauri capabilities (no raw `shell`/`fs`), Windows MotW (`Zone.Identifier`), RTLO/Bidi rejection, executable/macro/magic-byte lockout, zero-trust `auto_host_public_files` guard, local `blocked_blobs` blocklist, P2P sync stream rate limiting, lossless EXIF stripping, ZIP bomb guards, and strict CSP.
+4. **Deferred Auth Spec (`docs/KULEUVEN_AUTH_SPEC.md`):** Phase 3 deferred capability ticket authentication spec (Argon2id email hash + Ed25519 tickets).
+5. **Host-to-Play Cooperative Cache:** Nodes share unpinned course materials up to an 80% quota target, with automatic abundance-first LRU eviction at 90%, dwell time guards, sole-seed protection, signed deletion tombstones, and 86% quorum-based community deletion voting.
+6. **In-Place Auto-Updating:** GitHub Releases updater with HTTPS-only URL validation, streamed BLAKE3 hashing, and detached upgrade execution.
 
 ---
 
@@ -71,7 +73,7 @@ Perform a line-by-line inspection of the codebase across the following **8 Manda
 - **Files:** `src-tauri/src/storage/db.rs`, `src-tauri/src/storage/blob_tracker.rs`, `src-tauri/src/storage/eviction.rs`, `src-tauri/src/storage/hosting_worker.rs`, `src-tauri/src/storage/scarcity.rs`
 - **Audit Focus:**
   1. **Eviction Loop Logic:** Audit `eviction.rs`.
-     - *Specific Bug to Investigate:* Does the `while used > low_mark` loop contain an unconditional `break` statement that prevents complete eviction to the low watermark?
+     - Verify the `while used > low_mark` loop drains cleanly from 90% to 80% without premature exit or infinite loops.
      - Check priority order: does LRU evict abundant files ($\ge 3$ seeds) before rare files?
      - Does the dwell time guard (24-48h) or sole-seed protection create deadlock conditions where disk space cannot be freed even when quota is exceeded?
   2. **SQLite Concurrency & Multi-Network Isolation:**
@@ -105,10 +107,10 @@ Perform a line-by-line inspection of the codebase across the following **8 Manda
 ### TRACK 7: Auto-Updater, Detached Execution & Supply Chain
 - **Files:** `src-tauri/src/commands/backup_cmds.rs`, `src-tauri/Cargo.toml`, `.github/workflows/build.yml`
 - **Audit Focus:**
-  1. **Installer Verification (CRITICAL):**
+  1. **Installer Verification:**
      - Audit `download_app_update` and `install_app_update`.
-     - **Is there cryptographic signature or SHA-256 hash verification of the downloaded installer before execution?**
-     - If a compromised GitHub account or an attacker-controlled network redirects `releases/latest`, can an arbitrary malicious executable be silently executed with `/S`?
+     - Verify HTTPS/GitHub-only URL validation, asset-name sanitization, and streamed BLAKE3/SHA-256 hash verification prior to execution.
+     - Assess residual supply-chain risk if a GitHub release asset is replaced or intercepted.
   2. **Detached Script Command Injection:**
      - Audit the generated PowerShell script in `install_app_update`.
      - Is `installer_path` or `current_exe` vulnerable to PowerShell command injection if paths contain single quotes, semicolons, or format strings?
@@ -190,7 +192,7 @@ You are an expert Network Security Auditor and Forensic Protocol Analyst special
 ### Investigation Checklist:
 1. **SSDP / UPnP Multicast & NAT-PMP Broadcasts:**
    - Audit `engine.rs` endpoint builder. Is `PortmapperConfig::Disabled` enforced across all fallback builders?
-   - Does `iroh-relay` or `iroh-net` attempt any background SSDP discovery on `239.255.255.250:1900` or NAT-PMP on `224.0.0.1:5351`?
+   - Does `iroh-relay` or `iroh` attempt any background SSDP discovery on `239.255.255.250:1900` or NAT-PMP on `224.0.0.1:5351`?
 2. **Diagnostic Probe Safety (`diagnostic_cmds.rs`):**
    - Inspect every outbound network probe. Are any probes directed to non-standard or suspicious ports (e.g., past port 12345 NetBus alert)?
    - Does DNS resolution use trusted system resolvers or non-suspicious public resolvers (1.1.1.1:53)?
@@ -301,8 +303,7 @@ You are a Systems Software Security Auditor specializing in filesystem security,
    - Is `zip::ZipArchive` extraction validated against Zip-Slip traversal?
    - Is there a decompression bomb guard (maximum expansion limit)?
 3. **Eviction Loop Verification (`eviction.rs`):**
-   - Audit the eviction loop in `evict_to_quota`.
-   - Does line 153 contain an unconditional `break` that prevents the loop from evicting until `used <= low_mark`?
+   - Audit the eviction loop in `evict_to_quota` to confirm it drains to `used <= low_mark` without premature termination or deadlock.
    - Verify sole-seed protection: can an eviction pass ever delete a blob whose only active seed is the local node?
 4. **SQLite Concurrency & Multi-Network DB Isolation:**
    - Audit `switch_network_database` and WAL mode locking. Can concurrent background threads access SQLite during a database switch?

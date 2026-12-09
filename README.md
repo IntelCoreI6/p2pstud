@@ -21,7 +21,7 @@
 ## 🛠 Tech Stack
 
 - **Desktop Shell**: Tauri v2 (Rust backend, React + Vite frontend)
-- **P2P Layer**: Embedded `iroh`, `iroh-blobs`, `iroh-net`
+- **P2P Layer**: Embedded `iroh` 1.4, `iroh-blobs`, `iroh-relay`, `iroh-tickets` (EU relay default: `euc1-1.relay.n0.iroh.link`)
 - **Local DB**: Embedded SQLite (`rusqlite` with bundled SQLite source)
 - **Frontend**: React 18, TailwindCSS, Lucide Icons, PDF.js, Marked
 - **Anchor Daemon**: Rust binary with optional single-container Docker setup
@@ -143,8 +143,10 @@ anchor --data-dir /var/lib/p2pstud --relay-port 443 --cert-dir /etc/letsencrypt/
 
 ---
 
-## 🔒 Security Architecture
+## 🔒 Security Architecture (v0.1.58)
 
-1. **Strict Path Sanitization**: Path inputs undergo canonicalization checks against directory traversal (`safe_join`).
-2. **Cryptographic Identity**: Node Ed25519 SecretKey stored with owner-only access permissions (`0o600` on Linux, restricted Windows ACLs).
-3. **No Unauthenticated Listeners**: Control plane is strictly embedded in-process via Tauri IPC—no open HTTP/RPC ports bound to `0.0.0.0` on student laptops.
+1. **Least-Privilege Webview & Strict CSP**: Tauri v2 capabilities omit raw `shell`/`fs`; CSP enforces `object-src 'none'`, `form-action 'none'`, and `frame-ancestors 'none'`.
+2. **Strict Path & Archive Sanitization**: `safe_join` prevents directory traversal, rejects Unicode RTLO/Bidi spoofing, and enforces ZIP bomb guards (10,000-entry cap, >100:1 ratio limit, `.take()` bounds).
+3. **Materialized File Safety**: Windows Mark-of-the-Web (`Zone.Identifier`), executable/macro/magic-byte masquerading lockout, lossless JPEG/PNG EXIF stripping, and local content blocklist with physical disk wipe.
+4. **Campus Stealth & Zero-Trust Hosting**: `PortmapperConfig::Disabled`, relay-only TLS 443 camouflage on campus SSIDs, and opt-in `auto_host_public_files` guard on public swarms.
+5. **Cryptographic Identity & No Open RPC**: Ed25519 SecretKey stored with owner-only permissions (`0o600` on Linux, restricted Windows ACLs); control plane runs strictly in-process via Tauri IPC.

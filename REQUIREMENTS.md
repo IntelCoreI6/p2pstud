@@ -145,15 +145,12 @@
 
 | ID | Requirement | Priority | Status |
 |---|---|---|---|
-| R6.1 | Windows installers: NSIS Setup (`.exe`) and MSI (`.msi`) | Must | ✅ |
+| R6.1 | Windows installer: NSIS Setup (`.exe`) (`currentUser` mode, `allowDowngrades: true`; `.msi` dropped in v0.1.17) | Must | ✅ |
 | R6.2 | Windows Portable: ZIP archive bundling `p2pstud.exe` + `WebView2Loader.dll` | Must | ✅ |
 | R6.3 | Linux packages: `.deb` and `.AppImage` via Tauri v2 bundling | Must | ✅ |
 | R6.4 | Docker container for headless Linux anchor daemon (`debian:bookworm-slim`) | Must | ✅ |
 | R6.5 | System file manager launcher (`xdg-open` on Linux, `explorer` on Windows) | Must | ✅ |
 | R6.6 | CI workflow matrix testing and bundling on Windows and Ubuntu | Must | ✅ |
-
----
-
 
 ---
 
@@ -359,12 +356,14 @@ tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-fs    = "2"
 tauri-plugin-autostart = "2.0.0-rc.1"
-zip            = { version = "9.3.0", default-features = false, features = ["deflate"] }
+zip            = { version = "9.4.1", default-features = false, features = ["deflate"] }
 iroh           = "1.4"
+blake3         = "1"
 iroh-blobs     = "0.104"
 iroh-relay     = { version = "1.4", features = ["server"] }
 iroh-tickets   = "1.0"
 tokio          = { version = "1", features = ["full"] }
+socket2        = "0.5"
 rusqlite       = { version = "0.31", features = ["bundled", "backup"] }
 hex            = "0.4"
 serde          = { version = "1", features = ["derive"] }
@@ -372,17 +371,21 @@ serde_json     = "1"
 chrono         = { version = "0.4", features = ["serde", "clock"] }
 url            = "2"
 semver         = "1.0"
-reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 anyhow         = "1"
 thiserror      = "2"
 dirs           = "7"
-rfd            = "0.17"
-clap           = { version = "4", features = ["derive"] }
 tracing        = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes          = "1"
+rand           = "0.10"
+nonzero_ext    = "0.3"
+unicode-normalization = "0.1"
+clap           = { version = "4", features = ["derive"] }
 governor       = "0.7"
+rfd            = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 ```
 
 ---
 
-*Last updated: 2026-11-07 — updated with phase 2 completion, locked cargo dependencies, and lightweight anchor configuration.*
+*Last updated: 2026-12-09 — synced R6.1 and R7 dependency matrix with v0.1.58.*
