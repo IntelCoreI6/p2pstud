@@ -537,86 +537,6 @@ pub async fn read_file_bytes(
     Ok(vec![])
 }
 
-/// Add a local file to the workspace blob store.
-#[tauri::command]
-pub async fn add_file(local_path: String, state: State<'_, AppState>) -> Result<String, String> {
-    let path = std::path::Path::new(&local_path);
-
-    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat '{}': {e}", local_path))?;
-    if !meta.is_file() {
-        return Err(format!("'{}' is not a regular file", local_path));
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| crate::storage::path_utils::sanitize_virtual_path(n).ok());
-
-    let data = std::fs::read(path).map_err(|e| format!("read failed: {e}"))?;
-    let size_bytes = data.len() as u64;
-
-    let (store, owner_node_id, engine) = resolve_upload_context(&state).await?;
-
-    let tag_info = store
-        .blobs()
-        .add_bytes(bytes::Bytes::from(data))
-        .await
-        .map_err(|e| format!("blob import failed: {e}"))?;
-
-    let hash = tag_info.hash.to_hex().to_string();
-
-    let _ = store
-        .tags()
-        .set(
-            file_name.as_deref().unwrap_or(&hash).as_bytes(),
-            tag_info,
-        )
-        .await;
-
-    // If this hash previously had a deletion tombstone, clear it since the owner is intentionally re-uploading
-    let _ = crate::storage::blob_tracker::remove_deletion_tombstone(&state.db, &hash);
-
-    // Record in SQLite with filename and owner node ID.
-    upsert_blob(
-        &state.db,
-        &hash,
-        file_name.as_deref(),
-        size_bytes,
-        false,
-        Some(&owner_node_id),
-    )
-    .map_err(|e| e.to_string())?;
-
-    // Record initial seed for the local node
-    let _ = record_peer_seed(&state.db, &hash, &owner_node_id);
-
-    // Record upload bandwidth (once per successful upload)
-    state.bandwidth.record_upload(size_bytes);
-
-    // Broadcast file addition to the swarm
-    let record = BlobRecord {
-        hash: hash.clone(),
-        name: file_name.clone(),
-        size_bytes,
-        last_accessed_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64,
-        is_pinned: false,
-        owner_node_id: Some(owner_node_id.clone()),
-        delete_votes: Vec::new(),
-        keep_votes: Vec::new(),
-        deletion_scheduled_at: None,
-        seed_count: 1,
-        is_cached: true,
-        ..Default::default()
-    };
-    broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
-
-    tracing::info!(hash = %hash, name = ?file_name, owner = %owner_node_id, bytes = size_bytes, "Added file to workspace");
-    Ok(hash)
-}
-
 /// Save edited note content, replacing the previous revision of the file.
 ///
 /// Only the file's owner may save over it. If the content did not change the
@@ -1155,12 +1075,20 @@ pub async fn export_file(
 
     let requested = std::path::PathBuf::from(dest_path);
     let target = if requested.is_absolute() {
+        // SECURITY (AUDIT-09): Absolute export destinations must come from the native save dialog.
+        if !state.consume_approved_write_path(dest_path) {
+            return Err("Security restriction: Destination path must be selected via the native save dialog.".to_string());
+        }
         requested
     } else {
-        app.path()
+        let downloads = app
+            .path()
             .download_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join(requested)
+            .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?;
+        std::fs::create_dir_all(&downloads)
+            .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
+        crate::storage::path_utils::safe_join_new(&downloads, dest_path)
+            .map_err(|e| format!("Invalid relative destination path: {e}"))?
     };
 
     if let Some(parent) = target.parent() {
@@ -1179,7 +1107,7 @@ pub async fn export_file(
     std::fs::write(&target, safe_data)
         .map_err(|e| format!("failed to write destination file '{}': {e}", target.display()))?;
 
-    attach_windows_zone_identifier(&target);
+    let _ = attach_windows_zone_identifier(&target);
 
     Ok(())
 }
@@ -1340,6 +1268,8 @@ async fn load_or_fetch_blob_bytes(state: &AppState, hash: &str) -> Result<Vec<u8
 }
 
 /// Reduce a user-supplied file name to a safe bare file name.
+/// Strips Bidi/control characters, forbidden filesystem characters, and trailing dots/spaces
+/// (preventing Windows CreateFileW extension & MotW bypasses, AUDIT-02).
 fn safe_file_name(raw: &str, fallback: &str) -> String {
     let candidate = std::path::Path::new(raw.trim())
         .file_name()
@@ -1347,13 +1277,28 @@ fn safe_file_name(raw: &str, fallback: &str) -> String {
         .unwrap_or_default();
     let cleaned: String = candidate
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control()
+                && !crate::storage::path_utils::BIDI_CONTROL_CHARS.contains(c)
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .collect();
-    if cleaned.trim().is_empty() || cleaned == "." || cleaned == ".." {
-        fallback.to_string()
-    } else {
-        cleaned
+    let trimmed = cleaned
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return fallback.to_string();
     }
+    const RESERVED_NAMES: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).trim().to_ascii_uppercase();
+    if RESERVED_NAMES.contains(&stem.as_str()) {
+        return fallback.to_string();
+    }
+    trimmed.to_string()
 }
 
 /// Choose a non-colliding destination path by appending " (n)" before the extension.
@@ -1383,7 +1328,10 @@ fn unique_destination(dir: &std::path::Path, file_name: &str) -> std::path::Path
 
 /// Prompt a native save dialog for exporting a single catalog file.
 #[tauri::command]
-pub async fn pick_file_save_dialog(default_name: Option<String>) -> Result<Option<String>, String> {
+pub async fn pick_file_save_dialog(
+    default_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let name = safe_file_name(
         default_name.as_deref().unwrap_or("p2pstud-file.bin"),
         "p2pstud-file.bin",
@@ -1393,7 +1341,13 @@ pub async fn pick_file_save_dialog(default_name: Option<String>) -> Result<Optio
         .set_title("Save File Copy")
         .save_file()
         .await;
-    Ok(file.map(|h| h.path().to_string_lossy().to_string()))
+    if let Some(h) = file {
+        let p = h.path().to_string_lossy().to_string();
+        state.approve_write_path(&p);
+        Ok(Some(p))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Save a copy of a catalog file directly into the user's Downloads folder.
@@ -1431,52 +1385,61 @@ pub async fn download_file_to_downloads(
     let safe_data = crate::storage::metadata_stripper::strip_metadata_if_image(&target, &data);
     std::fs::write(&target, safe_data)
         .map_err(|e| format!("Failed to save '{}': {e}", target.display()))?;
-    attach_windows_zone_identifier(&target);
+    let _ = attach_windows_zone_identifier(&target);
     Ok(target.to_string_lossy().to_string())
 }
 
 /// Attach Mark-of-the-Web (Zone.Identifier) on Windows so downloaded/materialized files
 /// are properly inspected and sandboxed by Windows Defender, SmartScreen, and Office Protected View.
-fn attach_windows_zone_identifier(path: &std::path::Path) {
+pub(crate) fn attach_windows_zone_identifier(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let zone_path = format!("{}:Zone.Identifier", path.display());
-        let _ = std::fs::write(&zone_path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        std::fs::write(&zone_path, "[ZoneTransfer]\r\nZoneId=3\r\n")
+            .map_err(|e| format!("Failed to attach Windows Mark-of-the-Web: {e}"))?;
     }
     #[cfg(not(target_os = "windows"))]
     let _ = path;
+    Ok(())
 }
 
-/// Check if a target file has an executable, macro, or potentially hazardous script extension.
-fn is_dangerous_file_extension(path: &std::path::Path) -> bool {
+/// Strict allowlist of safe document and media extensions permitted for OS default-app launch (AUDIT-08).
+/// Rejects extensionless files, executables, scripts, macro Office formats, legacy OLE Office formats,
+/// web/HTML/SVG formats, and OS shortcut/installer handlers.
+fn is_safe_open_extension(path: &std::path::Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
     let lower = ext.to_ascii_lowercase();
-    const BLOCKED_EXTENSIONS: &[&str] = &[
-        "exe", "bat", "cmd", "com", "scr", "msi", "msp", "vbs", "vbe", "js", "jse", "wsf",
-        "wsh", "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "msh", "msh1", "msh2",
-        "mshxml", "msh1xml", "msh2xml", "inf", "reg", "hta", "cpl", "jar", "pif", "scf",
-        "lnk", "iso", "img", "vhd", "vhdx", "dll", "sys", "drv", "bin",
-        // Dangerous web and markup formats that execute active code when opened in browser
-        "html", "htm", "xhtml", "svg",
-        // Dangerous macro-enabled Office document formats
-        "docm", "xlsm", "pptm", "dotm", "xltm", "potm",
+    const ALLOWED_OPEN_EXTENSIONS: &[&str] = &[
+        "pdf",
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff",
+        "txt", "md", "csv", "json",
+        "docx", "xlsx", "pptx", "odt", "ods", "odp",
+        "mp3", "mp4", "wav", "flac", "ogg", "webm", "mkv", "avi", "mov",
+        "epub",
     ];
-    BLOCKED_EXTENSIONS.contains(&lower.as_str())
+    ALLOWED_OPEN_EXTENSIONS.contains(&lower.as_str())
 }
 
-/// Check if file content contains executable binary headers (PE/MZ, ELF, Mach-O)
-/// masquerading under harmless document, image, or text extensions.
+/// Check if a target file has an executable, macro, or potentially hazardous script extension.
+#[allow(dead_code)]
+fn is_dangerous_file_extension(path: &std::path::Path) -> bool {
+    !is_safe_open_extension(path)
+}
+
+/// Check if file content contains executable/script/OLE2-macro binary headers
+/// masquerading under harmless document, image, or text extensions, or fails
+/// positive magic-byte verification for known structured formats (AUDIT-08).
 fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
     let lower = ext.to_ascii_lowercase();
     const DOC_EXTENSIONS: &[&str] = &[
-        "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff",
-        "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "odt",
-        "mp3", "mp4", "wav", "flac", "ogg", "epub",
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff",
+        "txt", "md", "csv", "json", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+        "mp3", "mp4", "wav", "flac", "ogg", "webm", "mkv", "avi", "mov", "epub",
     ];
     if !DOC_EXTENSIONS.contains(&lower.as_str()) {
         return false;
@@ -1491,16 +1454,38 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
         return true;
     }
     // macOS Mach-O binary signatures
-    if data.len() >= 4 && (
-        &data[0..4] == b"\xfe\xed\xfa\xce" ||
-        &data[0..4] == b"\xfe\xed\xfa\xcf" ||
-        &data[0..4] == b"\xce\xfa\xed\xfe" ||
-        &data[0..4] == b"\xcf\xfa\xed\xfe" ||
-        &data[0..4] == b"\xca\xfe\xba\xbe"
-    ) {
+    if data.len() >= 4
+        && (&data[0..4] == b"\xfe\xed\xfa\xce"
+            || &data[0..4] == b"\xfe\xed\xfa\xcf"
+            || &data[0..4] == b"\xce\xfa\xed\xfe"
+            || &data[0..4] == b"\xcf\xfa\xed\xfe"
+            || &data[0..4] == b"\xca\xfe\xba\xbe")
+    {
         return true;
     }
-    false
+    // Unix shebang scripts masquerading as documents/images
+    if data.len() >= 2 && &data[0..2] == b"#!" && !matches!(lower.as_str(), "txt" | "md") {
+        return true;
+    }
+    // Legacy OLE2 Compound Binary (macro-capable .doc/.xls/.ppt) masquerading as modern OOXML/ODF/PDF/image
+    if data.len() >= 8 && &data[0..8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
+        return true;
+    }
+
+    // Positive magic-byte verification for common structured formats
+    match lower.as_str() {
+        "pdf" => {
+            let head = &data[..data.len().min(1024)];
+            !head.windows(5).any(|w| w == b"%PDF-")
+        }
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => {
+            data.len() < 4 || &data[0..4] != b"PK\x03\x04"
+        }
+        "png" => data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n",
+        "jpg" | "jpeg" => data.len() < 3 || &data[0..3] != b"\xFF\xD8\xFF",
+        "gif" => data.len() < 6 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a"),
+        _ => false,
+    }
 }
 
 /// Materialize a catalog file on disk and open it with the OS default application.
@@ -1528,26 +1513,37 @@ pub async fn open_file_with_default_app(
     std::fs::create_dir_all(&preview_dir)
         .map_err(|e| format!("Failed to create preview cache: {e}"))?;
 
+    // SECURITY (AUDIT-08): Derive the filename from the authoritative catalog DB record rather than
+    // trusting an arbitrary IPC-supplied filename from the WebView.
+    let db_name = crate::storage::blob_tracker::get_blob(&state.db, &hash)
+        .ok()
+        .flatten()
+        .and_then(|rec| rec.name);
+    let effective_name = db_name.as_deref().or(file_name.as_deref());
+
     let fallback = format!("{}-{}", &hash[..hash.len().min(8)], "file");
-    let name = safe_file_name(file_name.as_deref().unwrap_or(&fallback), &fallback);
+    let name = safe_file_name(effective_name.unwrap_or(&fallback), &fallback);
     let target = preview_dir.join(&name);
 
-    // SECURITY: Prevent arbitrary code execution from malicious shared files.
-    if is_dangerous_file_extension(&target) {
+    // SECURITY (AUDIT-08): Strict allowlist of safe document/media extensions only.
+    if !is_safe_open_extension(&target) {
         return Err(
-            "Security restriction: Opening executable, script, or binary files directly with the system viewer is blocked. Please download or save the file to inspect it safely."
+            "Security restriction: Opening this file type directly with the system viewer is blocked. Only verified documents and media may be opened directly; please save the file to inspect it safely."
                 .to_string(),
         );
     }
 
-    // SECURITY: Detect executable binary masquerading as document/image
+    // SECURITY: Detect executable/macro masquerading or invalid magic-byte headers
     if is_executable_masquerading_as_doc(&target, &data) {
-        return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Opening blocked.".to_string());
+        return Err("Security alert: This file claims to be a document or image, but contains executable/macro binary headers or invalid magic bytes (masquerading attack). Opening blocked.".to_string());
     }
 
     std::fs::write(&target, data)
         .map_err(|e| format!("Failed to write preview file '{}': {e}", target.display()))?;
-    attach_windows_zone_identifier(&target);
+    if let Err(e) = attach_windows_zone_identifier(&target) {
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("Security restriction: {e}. Refusing to launch unmarked file."));
+    }
 
     let target_str = target.to_string_lossy().to_string();
 
@@ -1598,7 +1594,9 @@ pub struct SelectedFileInfo {
 
 /// Native file picker dialog to pick one or more files without loading them into browser memory.
 #[tauri::command]
-pub async fn pick_files_dialog() -> Result<Option<Vec<SelectedFileInfo>>, String> {
+pub async fn pick_files_dialog(
+    state: State<'_, AppState>,
+) -> Result<Option<Vec<SelectedFileInfo>>, String> {
     let files = rfd::AsyncFileDialog::new()
         .set_title("Select Files to Upload")
         .pick_files()
@@ -1610,8 +1608,10 @@ pub async fn pick_files_dialog() -> Result<Option<Vec<SelectedFileInfo>>, String
             let path = handle.path().to_path_buf();
             let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file metadata: {e}"))?;
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let path_str = path.to_string_lossy().to_string();
+            state.approve_read_path(&path_str);
             list.push(SelectedFileInfo {
-                path: path.to_string_lossy().to_string(),
+                path: path_str,
                 name,
                 size_bytes: meta.len(),
             });
@@ -1624,7 +1624,9 @@ pub async fn pick_files_dialog() -> Result<Option<Vec<SelectedFileInfo>>, String
 
 /// Native file picker dialog to pick a ZIP file without loading it into browser memory.
 #[tauri::command]
-pub async fn pick_zip_dialog() -> Result<Option<SelectedFileInfo>, String> {
+pub async fn pick_zip_dialog(
+    state: State<'_, AppState>,
+) -> Result<Option<SelectedFileInfo>, String> {
     let file = rfd::AsyncFileDialog::new()
         .add_filter("ZIP Archives", &["zip"])
         .set_title("Select ZIP Archive to Import")
@@ -1635,8 +1637,10 @@ pub async fn pick_zip_dialog() -> Result<Option<SelectedFileInfo>, String> {
         let path = handle.path().to_path_buf();
         let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file metadata: {e}"))?;
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let path_str = path.to_string_lossy().to_string();
+        state.approve_read_path(&path_str);
         Ok(Some(SelectedFileInfo {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             name,
             size_bytes: meta.len(),
         }))
@@ -1983,6 +1987,10 @@ pub async fn import_zip_file(
     target_folder: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
+    // SECURITY (AUDIT-09): Only allow importing files explicitly selected via native file dialog.
+    if !state.consume_approved_read_path(&file_path) {
+        return Err("Security restriction: ZIP archive path must be selected via the native file picker.".to_string());
+    }
     let path = std::path::Path::new(&file_path);
     let archive_name = path
         .file_name()
@@ -2002,6 +2010,10 @@ pub async fn upload_file_path(
     target_name: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    // SECURITY (AUDIT-09): Only allow uploading files explicitly selected via native file dialog.
+    if !state.consume_approved_read_path(&file_path) {
+        return Err("Security restriction: File path must be selected via the native file picker.".to_string());
+    }
     let path = std::path::Path::new(&file_path);
     let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat file '{file_path}': {e}"))?;
     if !meta.is_file() {
@@ -2483,8 +2495,24 @@ mod tests {
         assert!(!is_dangerous_file_extension(Path::new("assignment.txt")));
         assert!(!is_dangerous_file_extension(Path::new("diagram.png")));
         assert!(!is_dangerous_file_extension(Path::new("photo.jpg")));
-        assert!(!is_dangerous_file_extension(Path::new("archive.zip")));
         assert!(!is_dangerous_file_extension(Path::new("dataset.csv")));
+
+        // AUDIT-08: Strict allowlist blocks additional dangerous handlers & extensionless files
+        assert!(is_dangerous_file_extension(Path::new("shortcut.url")));
+        assert!(is_dangerous_file_extension(Path::new("help.chm")));
+        assert!(is_dangerous_file_extension(Path::new("legacy.doc")));
+        assert!(is_dangerous_file_extension(Path::new("launcher.desktop")));
+        assert!(is_dangerous_file_extension(Path::new("script.command")));
+        assert!(is_dangerous_file_extension(Path::new("extensionless")));
+        assert!(is_dangerous_file_extension(Path::new("archive.zip")));
+    }
+
+    #[test]
+    fn test_audit_02_safe_file_name_strips_trailing_dots_and_bidi() {
+        assert_eq!(safe_file_name("payload.exe.", "fallback.bin"), "payload.exe");
+        assert_eq!(safe_file_name("payload.exe.   ", "fallback.bin"), "payload.exe");
+        assert_eq!(safe_file_name("doc\u{202E}fdp.exe", "fallback.bin"), "docfdp.exe");
+        assert_eq!(safe_file_name("CON .txt", "fallback.bin"), "fallback.bin");
     }
 
     #[test]
@@ -2498,6 +2526,16 @@ mod tests {
         // Linux ELF binary disguised as pdf
         let elf_header = b"\x7fELF\x02\x01\x01\x00";
         assert!(is_executable_masquerading_as_doc(Path::new("homework.pdf"), elf_header));
+
+        // AUDIT-08: Legacy OLE2 macro document renamed to .docx must be rejected
+        let ole2_header = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest";
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), ole2_header));
+
+        // AUDIT-08: Shebang script disguised as .pdf must be rejected
+        assert!(is_executable_masquerading_as_doc(Path::new("notes.pdf"), b"#!/bin/sh\nrm -rf /"));
+
+        // Legitimate OOXML .docx (ZIP PK\x03\x04)
+        assert!(!is_executable_masquerading_as_doc(Path::new("report.docx"), b"PK\x03\x04dummy"));
 
         // Legitimate PDF (starts with %PDF-)
         let real_pdf = b"%PDF-1.7\n%\xb5\xed\xae\xfb\n";

@@ -99,9 +99,10 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&blob_dir)?;
     let store = BlobStore::load(&blob_dir).await?;
 
-    // Build QUIC endpoint.
+    // Build QUIC endpoint (PortmapperConfig::Disabled prevents UPnP SSDP / NAT-PMP multicast leaks, AUDIT-10).
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         .relay_mode(if args.no_relay {
             RelayMode::Default
         } else {

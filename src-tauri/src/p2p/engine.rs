@@ -122,6 +122,16 @@ impl IrohEngine {
                 {
                     Ok(ep) => ep,
                     Err(e2) => {
+                        if initial_profile == crate::p2p::network_profile::NetworkProfile::Campus {
+                            // SECURITY (AUDIT-11): Never fall back to RelayMode::Disabled on Campus networks;
+                            // return Err so the startup retry loop reconnects to the TLS 443 relay instead of
+                            // leaking direct UDP traffic.
+                            tracing::warn!(
+                                "Failed to bind with default relay on Campus network ({}); refusing RelayMode::Disabled fallback so startup retries relay bind",
+                                e2
+                            );
+                            return Err(e2.into());
+                        }
                         tracing::warn!("Failed to bind with default relay: {}. Falling back to local-only RelayMode::Disabled...", e2);
                         Endpoint::builder(presets::N0)
                             .secret_key(secret_key.clone())

@@ -22,6 +22,46 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub bandwidth: Arc<BandwidthTracker>,
     pub data_dir: std::path::PathBuf,
+    /// Backend-only single-use allowlist of paths approved via native `rfd` open dialogs (AUDIT-09).
+    approved_read_paths: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Backend-only single-use allowlist of paths approved via native `rfd` save dialogs (AUDIT-09).
+    approved_write_paths: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl AppState {
+    pub fn approve_read_path(&self, path: &str) {
+        if let Ok(mut set) = self.approved_read_paths.lock() {
+            if set.len() > 1024 {
+                set.clear();
+            }
+            set.insert(path.trim().to_string());
+        }
+    }
+
+    pub fn consume_approved_read_path(&self, path: &str) -> bool {
+        if let Ok(mut set) = self.approved_read_paths.lock() {
+            set.remove(path.trim())
+        } else {
+            false
+        }
+    }
+
+    pub fn approve_write_path(&self, path: &str) {
+        if let Ok(mut set) = self.approved_write_paths.lock() {
+            if set.len() > 1024 {
+                set.clear();
+            }
+            set.insert(path.trim().to_string());
+        }
+    }
+
+    pub fn consume_approved_write_path(&self, path: &str) -> bool {
+        if let Ok(mut set) = self.approved_write_paths.lock() {
+            set.remove(path.trim())
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -96,6 +136,8 @@ pub fn run() {
                 db: db.clone(),
                 bandwidth: bandwidth.clone(),
                 data_dir: data_dir.clone(),
+                approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+                approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
             };
             app.manage(state);
 
@@ -346,7 +388,6 @@ pub fn run() {
             commands::file_cmds::list_blocked_files_detailed,
             commands::file_cmds::list_files,
             commands::file_cmds::read_file_bytes,
-            commands::file_cmds::add_file,
             commands::file_cmds::save_note,
             commands::file_cmds::upload_file_bytes,
             commands::file_cmds::upload_file_path,

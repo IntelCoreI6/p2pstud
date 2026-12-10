@@ -35,7 +35,7 @@ pub fn strip_jpeg_metadata(data: &[u8]) -> Option<Vec<u8>> {
 
     while i < data.len() {
         // Skip any fill 0xFF bytes before marker
-        while i < data.len() && data[i] != 0xFF {
+        if i < data.len() && data[i] != 0xFF {
             return None;
         }
         while i + 1 < data.len() && data[i + 1] == 0xFF {

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::storage::blob_tracker::{
     cast_delete_vote, cast_keep_vote, delete_blob, get_blob, list_all_blobs, record_peer_seed,
     remove_delete_vote, remove_keep_vote, remove_peer_seed, rename_blob,
-    upsert_catalog_blob, BlobRecord,
+    upsert_remote_catalog_blob, BlobRecord,
 };
 use crate::storage::db::Database;
 
@@ -36,7 +36,14 @@ pub fn get_sync_alpn(db: &Database) -> Vec<u8> {
 }
 
 fn is_valid_blob_hash(h: &str) -> bool {
-    h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) && h.parse::<iroh_blobs::Hash>().is_ok()
+    crate::storage::path_utils::is_valid_blob_hash(h) && h.parse::<iroh_blobs::Hash>().is_ok()
+}
+
+fn is_valid_app_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
 fn sanitize_incoming_name(name: Option<&str>) -> Option<String> {
@@ -205,36 +212,38 @@ impl CatalogSyncHandler {
                         continue;
                     }
                     let clean_name = sanitize_incoming_name(r.name.as_deref());
-                    let _ = upsert_catalog_blob(
+                    let _ = upsert_remote_catalog_blob(
                         &self.db,
                         &r.hash,
                         clean_name.as_deref(),
                         r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                        false, // peer metadata starts unpinned locally until user pins or downloads
                         r.owner_node_id.as_deref(),
+                        sender_peer_id,
                     );
-                    for voter in r.delete_votes {
-                        // SECURITY (VULN-02): Only accept votes from authenticated peer connection
-                        if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter)).unwrap_or(false) {
-                            let _ = cast_delete_vote(&self.db, &r.hash, &voter);
+                    if let Some(peer_id) = sender_peer_id {
+                        for voter in r.delete_votes.into_iter().take(64) {
+                            // SECURITY (VULN-02 / AUDIT-04): Verify match, then persist canonical authenticated peer_id
+                            if crate::storage::db::is_matching_node_id(peer_id, &voter) {
+                                let _ = cast_delete_vote(&self.db, &r.hash, peer_id);
+                                break;
+                            }
                         }
-                    }
-                    for voter in r.keep_votes {
-                        // SECURITY (VULN-02): Only accept votes from authenticated peer connection
-                        if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter)).unwrap_or(false) {
-                            let _ = cast_keep_vote(&self.db, &r.hash, &voter);
+                        for voter in r.keep_votes.into_iter().take(64) {
+                            if crate::storage::db::is_matching_node_id(peer_id, &voter) {
+                                let _ = cast_keep_vote(&self.db, &r.hash, peer_id);
+                                break;
+                            }
                         }
-                    }
-                    if r.is_cached {
-                        if let Some(peer_id) = sender_peer_id {
+                        if r.is_cached {
                             let _ = record_peer_seed(&self.db, &r.hash, peer_id);
+                        } else {
+                            let _ = remove_peer_seed(&self.db, &r.hash, peer_id);
                         }
-                    } else if let Some(peer_id) = sender_peer_id {
-                        let _ = remove_peer_seed(&self.db, &r.hash, peer_id);
                     }
                 }
-                // Respond with our own catalog dump with accurate is_cached flags
+                // Respond with our own catalog dump with accurate is_cached flags (capped to 500, AUDIT-07)
                 let mut my_records = list_all_blobs(&self.db).unwrap_or_default();
+                my_records.truncate(500);
                 if let Some(ref s) = self.store {
                     for rec in &mut my_records {
                         if let Ok(parsed) = rec.hash.parse::<iroh_blobs::Hash>() {
@@ -257,96 +266,70 @@ impl CatalogSyncHandler {
                 let clean_name = sanitize_incoming_name(r.name.as_deref());
 
                 if let Some(target_name) = clean_name.as_deref() {
-                    let existing: Option<(String, i64)> = {
+                    let existing: Option<String> = {
                         let conn = self.db.lock();
                         use rusqlite::OptionalExtension;
                         conn.query_row(
-                            "SELECT hash, last_accessed_at FROM local_blobs WHERE name = ?1 LIMIT 1",
+                            "SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1",
                             rusqlite::params![target_name],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| row.get(0),
                         )
                         .optional()
                         .unwrap_or(None)
                     };
 
-                    if let Some((local_hash, local_time)) = existing {
+                    if let Some(local_hash) = existing {
                         if local_hash != r.hash {
-                            // Offline split-brain conflict resolution (Step 37)
-                            let incoming_time = r.catalog_first_seen_at.unwrap_or(r.last_accessed_at);
-                            let incoming_wins = if incoming_time != local_time {
-                                incoming_time < local_time
-                            } else {
-                                r.hash < local_hash
-                            };
-
+                            // SECURITY (AUDIT-05): Never displace an existing local file's path
+                            // based on an untrusted remote timestamp. Rename the incoming entry instead.
                             let sender_short = sender_peer_id
                                 .map(|s| &s[..8.min(s.len())])
                                 .unwrap_or("peer");
-                            let local_short = &local_hash[..8.min(local_hash.len())];
-
-                            if incoming_wins {
-                                // Incoming file is older -> it wins original path
-                                let new_local_name = resolve_path_conflict(target_name, local_short);
-                                let _ = rename_blob(&self.db, &local_hash, &new_local_name);
-                                let _ = upsert_catalog_blob(
-                                    &self.db,
-                                    &r.hash,
-                                    Some(target_name),
-                                    r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                                    false,
-                                    r.owner_node_id.as_deref(),
-                                );
-                            } else {
-                                // Local file is older -> it wins original path
-                                let new_incoming_name = resolve_path_conflict(target_name, sender_short);
-                                let _ = upsert_catalog_blob(
-                                    &self.db,
-                                    &r.hash,
-                                    Some(&new_incoming_name),
-                                    r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                                    false,
-                                    r.owner_node_id.as_deref(),
-                                );
-                            }
+                            let new_incoming_name = resolve_path_conflict(target_name, sender_short);
+                            let _ = upsert_remote_catalog_blob(
+                                &self.db,
+                                &r.hash,
+                                Some(&new_incoming_name),
+                                r.size_bytes.min(100 * 1024 * 1024 * 1024),
+                                r.owner_node_id.as_deref(),
+                                sender_peer_id,
+                            );
                         } else {
-                            let _ = upsert_catalog_blob(
+                            let _ = upsert_remote_catalog_blob(
                                 &self.db,
                                 &r.hash,
                                 Some(target_name),
                                 r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                                false,
                                 r.owner_node_id.as_deref(),
+                                sender_peer_id,
                             );
                         }
                     } else {
-                        let _ = upsert_catalog_blob(
+                        let _ = upsert_remote_catalog_blob(
                             &self.db,
                             &r.hash,
                             Some(target_name),
                             r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                            false,
                             r.owner_node_id.as_deref(),
+                            sender_peer_id,
                         );
                     }
                 }
 
-                for voter in r.delete_votes {
-                    // SECURITY (VULN-02): Only accept votes from authenticated peer connection
-                    if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter)).unwrap_or(false) {
-                        let _ = cast_delete_vote(&self.db, &r.hash, &voter);
-                    }
-                }
-                for voter in r.keep_votes {
-                    // SECURITY (VULN-02): Only accept votes from authenticated peer connection
-                    if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter)).unwrap_or(false) {
-                        let _ = cast_keep_vote(&self.db, &r.hash, &voter);
-                    }
-                }
                 if let Some(peer_id) = sender_peer_id {
+                    for voter in r.delete_votes.into_iter().take(64) {
+                        if crate::storage::db::is_matching_node_id(peer_id, &voter) {
+                            let _ = cast_delete_vote(&self.db, &r.hash, peer_id);
+                            break;
+                        }
+                    }
+                    for voter in r.keep_votes.into_iter().take(64) {
+                        if crate::storage::db::is_matching_node_id(peer_id, &voter) {
+                            let _ = cast_keep_vote(&self.db, &r.hash, peer_id);
+                            break;
+                        }
+                    }
                     let _ = record_peer_seed(&self.db, &r.hash, peer_id);
-                }
-                if let Some(owner) = &r.owner_node_id {
-                    let _ = record_peer_seed(&self.db, &r.hash, owner);
                 }
                 Ok(None)
             }
@@ -380,6 +363,9 @@ impl CatalogSyncHandler {
                 Ok(None)
             }
             SyncMessage::FileDeletedTombstone(tombstone) => {
+                if !is_valid_blob_hash(&tombstone.hash) {
+                    return Ok(None);
+                }
                 let hash_clone = tombstone.hash.clone();
                 if crate::storage::blob_tracker::record_deletion_tombstone(&self.db, &tombstone).unwrap_or(false) {
                     if let Some(ref s) = self.store {
@@ -392,6 +378,9 @@ impl CatalogSyncHandler {
                 // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
                 remote_tombstones.truncate(500);
                 for t in remote_tombstones {
+                    if !is_valid_blob_hash(&t.hash) {
+                        continue;
+                    }
                     let hash_clone = t.hash.clone();
                     if crate::storage::blob_tracker::record_deletion_tombstone(&self.db, &t).unwrap_or(false) {
                         if let Some(ref s) = self.store {
@@ -399,7 +388,8 @@ impl CatalogSyncHandler {
                         }
                     }
                 }
-                let my_tombstones = crate::storage::blob_tracker::list_all_tombstones(&self.db).unwrap_or_default();
+                let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(&self.db).unwrap_or_default();
+                my_tombstones.truncate(500);
                 Ok(Some(SyncMessage::TombstoneDump(my_tombstones)))
             }
             SyncMessage::FileVoteDelete {
@@ -409,9 +399,9 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                // SECURITY: Verify voter is the authenticated QUIC sender to prevent vote spoofing
-                if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)).unwrap_or(false) {
-                    let _ = cast_delete_vote(&self.db, &hash, &voter_node_id);
+                // SECURITY (AUDIT-04): Always pass canonical authenticated sender_peer_id, never the wire string
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                    let _ = cast_delete_vote(&self.db, &hash, peer_id);
                 } else {
                     tracing::warn!(
                         hash = %hash,
@@ -429,8 +419,8 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)).unwrap_or(false) {
-                    let _ = remove_delete_vote(&self.db, &hash, &voter_node_id);
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                    let _ = remove_delete_vote(&self.db, &hash, peer_id);
                 } else {
                     tracing::warn!(
                         hash = %hash,
@@ -448,8 +438,8 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)).unwrap_or(false) {
-                    let _ = cast_keep_vote(&self.db, &hash, &voter_node_id);
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                    let _ = cast_keep_vote(&self.db, &hash, peer_id);
                 } else {
                     tracing::warn!(
                         hash = %hash,
@@ -467,8 +457,8 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)).unwrap_or(false) {
-                    let _ = remove_keep_vote(&self.db, &hash, &voter_node_id);
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                    let _ = remove_keep_vote(&self.db, &hash, peer_id);
                 } else {
                     tracing::warn!(
                         hash = %hash,
@@ -511,11 +501,22 @@ impl CatalogSyncHandler {
                 Ok(None)
             }
             SyncMessage::FileSeeded { hash, seeder_node_id } => {
-                let _ = record_peer_seed(&self.db, &hash, &seeder_node_id);
+                if !is_valid_blob_hash(&hash) {
+                    return Ok(None);
+                }
+                // SECURITY (AUDIT-06): Bind seeder identity strictly to authenticated QUIC peer
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
+                    let _ = record_peer_seed(&self.db, &hash, peer_id);
+                }
                 Ok(None)
             }
             SyncMessage::FileUnseeded { hash, seeder_node_id } => {
-                let _ = remove_peer_seed(&self.db, &hash, &seeder_node_id);
+                if !is_valid_blob_hash(&hash) {
+                    return Ok(None);
+                }
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
+                    let _ = remove_peer_seed(&self.db, &hash, peer_id);
+                }
                 Ok(None)
             }
             SyncMessage::FileRated {
@@ -526,8 +527,8 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)).unwrap_or(false) {
-                    let _ = crate::storage::blob_tracker::rate_file(&self.db, &hash, &voter_node_id, rating);
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                    let _ = crate::storage::blob_tracker::rate_file(&self.db, &hash, peer_id, rating);
                 }
                 Ok(None)
             }
@@ -539,11 +540,11 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if sender_peer_id.map(|s| crate::storage::db::is_matching_node_id(s, &reporter_node_id)).unwrap_or(false) {
+                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &reporter_node_id)) {
                     let _ = crate::storage::blob_tracker::report_dangerous(
                         &self.db,
                         &hash,
-                        &reporter_node_id,
+                        peer_id,
                         reason.as_deref(),
                     );
                 }
@@ -595,15 +596,30 @@ impl CatalogSyncHandler {
                 Ok(None)
             }
             SyncMessage::FolderCreated { path } => {
-                let _ = crate::storage::blob_tracker::create_virtual_folder(&self.db, &path);
+                // SECURITY (AUDIT-06): Sanitize folder path against traversal and Bidi characters
+                if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
+                    let _ = crate::storage::blob_tracker::create_virtual_folder(&self.db, &clean);
+                } else {
+                    tracing::warn!(path = %path, "Rejected FolderCreated with invalid path");
+                }
                 Ok(None)
             }
             SyncMessage::FolderDeleted { path } => {
-                let _ = crate::storage::blob_tracker::delete_virtual_folder_cascade(&self.db, &path);
+                // SECURITY (AUDIT-06): Sanitize path and enforce check_folder_empty before deletion
+                if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
+                    let _ = crate::storage::blob_tracker::delete_virtual_folder(&self.db, &clean);
+                } else {
+                    tracing::warn!(path = %path, "Rejected FolderDeleted with invalid path");
+                }
                 Ok(None)
             }
-            SyncMessage::NodeAnnounce { node_id, app_version } => {
-                let _ = crate::storage::blob_tracker::record_peer_version(&self.db, &node_id, &app_version);
+            SyncMessage::NodeAnnounce { node_id: _, app_version } => {
+                // SECURITY (AUDIT-06): Always bind version announcements to authenticated sender_peer_id
+                if let Some(peer_id) = sender_peer_id {
+                    if is_valid_app_version(&app_version) {
+                        let _ = crate::storage::blob_tracker::record_peer_version(&self.db, peer_id, &app_version);
+                    }
+                }
                 let my_version = env!("CARGO_PKG_VERSION").to_string();
                 Ok(Some(SyncMessage::NodeAnnounce {
                     node_id: self.our_node_id.clone(),
@@ -632,17 +648,30 @@ impl ProtocolHandler for CatalogSyncHandler {
                     let _ = send.finish();
                     continue;
                 }
+                let Ok(permit) = sync_stream_semaphore().clone().try_acquire_owned() else {
+                    tracing::warn!(remote = %remote_id, "Global sync concurrency limit reached; rejecting stream");
+                    let _ = send.finish();
+                    continue;
+                };
                 let this = this.clone();
                 let sender_peer = sender_peer.clone();
                 tokio::spawn(async move {
-                    if let Ok(bytes) = recv.read_to_end(2 * 1024 * 1024).await {
+                    let _permit = permit;
+                    let io_timeout = std::time::Duration::from_secs(15);
+                    if let Ok(Ok(bytes)) =
+                        tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
+                    {
                         crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
                         if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
                             if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                 if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                     let len = reply_bytes.len() as u64;
-                                    let _ = send.write_all(&reply_bytes).await;
-                                    crate::p2p::bandwidth::record_global_upload(len);
+                                    if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
+                                        .await
+                                        .is_ok()
+                                    {
+                                        crate::p2p::bandwidth::record_global_upload(len);
+                                    }
                                 }
                             }
                         }
@@ -655,22 +684,42 @@ impl ProtocolHandler for CatalogSyncHandler {
     }
 }
 
+/// Global concurrency cap on in-flight incoming catalog sync stream handlers (AUDIT-07).
+fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
 static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<iroh::EndpointId>> = std::sync::RwLock::new(Vec::new());
 
-static PEER_SYNC_RATE_LIMITER: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
+
+fn peer_sync_rate_limiter() -> &'static std::sync::Mutex<PeerRateLimiterMap> {
+    static LIMITER: std::sync::OnceLock<std::sync::Mutex<PeerRateLimiterMap>> =
+        std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 
 fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
     const MAX_STREAMS_PER_WINDOW: u32 = 40;
     const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
+    const MAX_TRACKED_PEERS: usize = 4096;
 
-    let mut lock = match PEER_SYNC_RATE_LIMITER.lock() {
+    // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
+    let mut lock = match peer_sync_rate_limiter().lock() {
         Ok(guard) => guard,
-        Err(_) => return true,
+        Err(_) => return false,
     };
 
     let now = std::time::Instant::now();
+    // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
+    if lock.len() >= 1024 {
+        lock.retain(|_, (_, ts)| now.duration_since(*ts) <= WINDOW_DURATION * 2);
+    }
+    if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_PEERS {
+        return false;
+    }
+
     let entry = lock.entry(peer_id).or_insert((0, now));
     if now.duration_since(entry.1) > WINDOW_DURATION {
         *entry = (1, now);
@@ -684,8 +733,12 @@ fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
 }
 
 pub fn register_active_peer(peer_id: iroh::EndpointId) {
+    const MAX_ACTIVE_SWARM_PEERS: usize = 128;
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
         if !lock.contains(&peer_id) {
+            if lock.len() >= MAX_ACTIVE_SWARM_PEERS {
+                lock.remove(0);
+            }
             lock.push(peer_id);
         }
     }
@@ -743,8 +796,10 @@ pub async fn sync_catalog_with_peer(
             let _ = ann_send.write_all(&ann_bytes).await;
             let _ = ann_send.finish();
             if let Ok(reply) = ann_recv.read_to_end(64 * 1024).await {
-                if let Ok(SyncMessage::NodeAnnounce { node_id, app_version }) = serde_json::from_slice(&reply) {
-                    let _ = crate::storage::blob_tracker::record_peer_version(db, &node_id, &app_version);
+                if let Ok(SyncMessage::NodeAnnounce { node_id: _, app_version }) = serde_json::from_slice(&reply) {
+                    if is_valid_app_version(&app_version) {
+                        let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, &app_version);
+                    }
                 } else {
                     let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
                 }
@@ -758,17 +813,22 @@ pub async fn sync_catalog_with_peer(
 
     // 1. Synchronize cryptographically signed deletion tombstones first
     // so any files deleted by their legitimate owners are purged locally and remotely before catalog exchange
-    let my_tombstones = crate::storage::blob_tracker::list_all_tombstones(db).unwrap_or_default();
+    let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(db).unwrap_or_default();
+    my_tombstones.truncate(500);
     if let Ok((mut t_send, mut t_recv)) = connection.open_bi().await {
         let t_msg = SyncMessage::TombstoneDump(my_tombstones);
         if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
             let _ = t_send.write_all(&t_bytes).await;
             let _ = t_send.finish();
             if let Ok(t_reply_bytes) = t_recv.read_to_end(1024 * 1024).await {
-                if let Ok(SyncMessage::TombstoneDump(remote_tombstones)) =
+                if let Ok(SyncMessage::TombstoneDump(mut remote_tombstones)) =
                     serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
                 {
+                    remote_tombstones.truncate(500);
                     for t in remote_tombstones {
+                        if !is_valid_blob_hash(&t.hash) {
+                            continue;
+                        }
                         let hash_clone = t.hash.clone();
                         if crate::storage::blob_tracker::record_deletion_tombstone(db, &t).unwrap_or(false) {
                             if let Some(s) = store {
@@ -784,6 +844,7 @@ pub async fn sync_catalog_with_peer(
     let (mut send, mut recv) = connection.open_bi().await?;
 
     let mut my_records = list_all_blobs(db)?;
+    my_records.truncate(500);
     if let Some(s) = store {
         for rec in &mut my_records {
             if let Ok(parsed) = rec.hash.parse::<iroh_blobs::Hash>() {
@@ -814,24 +875,25 @@ pub async fn sync_catalog_with_peer(
                     continue;
                 }
                 let clean_name = sanitize_incoming_name(r.name.as_deref());
-                let _ = upsert_catalog_blob(
+                let _ = upsert_remote_catalog_blob(
                     db,
                     &r.hash,
                     clean_name.as_deref(),
                     r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                    false,
                     r.owner_node_id.as_deref(),
+                    Some(&peer_id_str),
                 );
-                for voter in r.delete_votes {
-                    // SECURITY (VULN-02): Only accept votes from authenticated peer connection
+                for voter in r.delete_votes.into_iter().take(64) {
+                    // SECURITY (VULN-02 / AUDIT-04): Pass canonical authenticated peer_id_str
                     if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
-                        let _ = cast_delete_vote(db, &r.hash, &voter);
+                        let _ = cast_delete_vote(db, &r.hash, &peer_id_str);
+                        break;
                     }
                 }
-                for voter in r.keep_votes {
-                    // SECURITY (VULN-02): Only accept votes from authenticated peer connection
+                for voter in r.keep_votes.into_iter().take(64) {
                     if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
-                        let _ = cast_keep_vote(db, &r.hash, &voter);
+                        let _ = cast_keep_vote(db, &r.hash, &peer_id_str);
+                        break;
                     }
                 }
                 if r.is_cached {
@@ -862,8 +924,25 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
         }
     };
 
+    // SECURITY (AUDIT-11): When the local endpoint is in relay-only mode (Campus Stealth / Privacy Shield),
+    // explicitly construct a relay-only EndpointAddr rather than dialing a bare EndpointId.
+    let local_addr = endpoint.addr();
+    let relay_only = local_addr.ip_addrs().next().is_none();
+    let local_relays: Vec<iroh::RelayUrl> = local_addr.relay_urls().cloned().collect();
+
     for peer_id in peers {
-        let peer_addr = EndpointAddr::from(peer_id);
+        let mut peer_addr = EndpointAddr::new(peer_id);
+        if relay_only {
+            if local_relays.is_empty() {
+                if let Ok(eu) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
+                    peer_addr = peer_addr.with_relay_url(eu);
+                }
+            } else {
+                for r in &local_relays {
+                    peer_addr = peer_addr.with_relay_url(r.clone());
+                }
+            }
+        }
         let ep = endpoint.clone();
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
@@ -977,14 +1056,15 @@ mod tests {
 
         let _ = handler.handle_message(SyncMessage::FileAdded(incoming_record), Some("nodeB_peer_id")).await;
 
-        // Incoming file wins original name "notes.pdf"
-        let incoming_blob = get_blob(&db, incoming_hash).unwrap().unwrap();
-        assert_eq!(incoming_blob.name.as_deref(), Some("notes.pdf"));
-
-        // Local file was deterministically renamed with its short ID
+        // SECURITY (AUDIT-05): Existing local file keeps its original path; untrusted remote
+        // peer cannot hijack or displace it by forging an older timestamp.
         let local_blob = get_blob(&db, local_hash).unwrap().unwrap();
-        let local_name = local_blob.name.unwrap();
-        assert!(local_name.starts_with("notes (") && local_name.ends_with(").pdf"));
+        assert_eq!(local_blob.name.as_deref(), Some("notes.pdf"));
+
+        // Incoming conflicting file is deterministically renamed with the sender's short ID
+        let incoming_blob = get_blob(&db, incoming_hash).unwrap().unwrap();
+        let incoming_name = incoming_blob.name.unwrap();
+        assert!(incoming_name.starts_with("notes (") && incoming_name.ends_with(").pdf"));
     }
 
     #[test]
@@ -1004,5 +1084,71 @@ mod tests {
 
         // Independent peer_b is not affected
         assert!(check_peer_sync_rate_limit(peer_b));
+    }
+
+    #[tokio::test]
+    async fn audit_04_and_06_sync_vote_canonicalization_and_folder_guards() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        crate::storage::blob_tracker::upsert_blob(&db, hash, Some("Course/notes.pdf"), 1024, false, Some("owner_x")).unwrap();
+        crate::storage::blob_tracker::create_virtual_folder(&db, "Course").unwrap();
+
+        // AUDIT-04: Single peer sending case/whitespace variants of its ID only gets 1 delete vote
+        let sender = SecretKey::generate().public().to_string();
+        let _ = handler
+            .handle_message(
+                SyncMessage::FileVoteDelete {
+                    hash: hash.to_string(),
+                    voter_node_id: sender.clone(),
+                },
+                Some(&sender),
+            )
+            .await;
+        let _ = handler
+            .handle_message(
+                SyncMessage::FileVoteDelete {
+                    hash: hash.to_string(),
+                    voter_node_id: format!("  {}  ", sender.to_ascii_uppercase()),
+                },
+                Some(&sender),
+            )
+            .await;
+        let rec = get_blob(&db, hash).unwrap().unwrap();
+        assert_eq!(rec.delete_votes.len(), 1);
+
+        // AUDIT-06: FolderDeleted on non-empty folder must NOT remove it
+        let _ = handler
+            .handle_message(
+                SyncMessage::FolderDeleted {
+                    path: "Course".to_string(),
+                },
+                Some(&sender),
+            )
+            .await;
+        let folders = crate::storage::blob_tracker::list_virtual_folders(&db).unwrap();
+        assert!(folders.contains(&"Course".to_string()));
+
+        // AUDIT-06: Spoofed NodeAnnounce records authenticated sender, not forged node_id
+        let _ = handler
+            .handle_message(
+                SyncMessage::NodeAnnounce {
+                    node_id: "forged_fake_peer".to_string(),
+                    app_version: "0.1.59".to_string(),
+                },
+                Some(&sender),
+            )
+            .await;
+        let conn = db.lock();
+        let forged_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM peer_versions WHERE node_id = 'forged_fake_peer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(forged_count, 0);
     }
 }

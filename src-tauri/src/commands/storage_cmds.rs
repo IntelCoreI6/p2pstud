@@ -567,15 +567,41 @@ pub async fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 
-/// Retrieve an arbitrary application setting by key.
+/// Explicit allowlist of non-sensitive settings readable from the WebView (AUDIT-03).
+const ALLOWED_READ_SETTINGS: &[&str] = &[
+    "onboarding_complete",
+    "update_pending",
+    "auto_host_public_files",
+    "autostart_enabled",
+    "bandwidth_cap",
+    "pause_on_battery",
+    "warn_metered",
+    "theme",
+];
+
+/// Explicit allowlist of non-sensitive UI settings writable from the WebView (AUDIT-03).
+/// Security-sensitive keys (`update_*`, `custom_blob_dir`, `network_secret`, etc.) must only
+/// be modified by dedicated validated Rust commands.
+const ALLOWED_WRITE_SETTINGS: &[&str] = &[
+    "onboarding_complete",
+    "theme",
+];
+
+/// Retrieve an allowlisted application setting by key.
 #[tauri::command]
 pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    if !ALLOWED_READ_SETTINGS.contains(&key.as_str()) {
+        return Err(format!("Access denied: setting '{key}' is not readable via generic IPC"));
+    }
     state.db.get_setting(&key).map_err(|e| e.to_string())
 }
 
-/// Persist an arbitrary application setting by key.
+/// Persist an allowlisted application setting by key.
 #[tauri::command]
 pub async fn set_setting(key: String, value: String, state: State<'_, AppState>) -> Result<(), String> {
+    if !ALLOWED_WRITE_SETTINGS.contains(&key.as_str()) {
+        return Err(format!("Access denied: setting '{key}' is not writable via generic IPC"));
+    }
     state.db.set_setting(&key, &value).map_err(|e| e.to_string())
 }
 
@@ -639,6 +665,28 @@ pub async fn set_cache_directory(
         return Err("Path contains null byte".to_string());
     }
     let dir = std::path::PathBuf::from(trimmed);
+    if !dir.is_absolute() {
+        return Err("Custom cache directory must be an absolute path".to_string());
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Directory traversal '..' is not permitted in cache directory path".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
+    let lower_trimmed = lower.trim_end_matches('/');
+    if lower_trimmed.is_empty()
+        || lower_trimmed == "c:"
+        || lower_trimmed.starts_with("c:/windows")
+        || lower_trimmed.starts_with("c:/program files")
+        || matches!(
+            lower_trimmed,
+            "/etc" | "/usr" | "/bin" | "/sbin" | "/boot" | "/sys" | "/proc" | "/dev" | "/system"
+        )
+    {
+        return Err("Refusing to use a protected system directory for blob cache storage".to_string());
+    }
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Cannot create or access directory {}: {}", dir.display(), e))?;
     state.db.set_setting("custom_blob_dir", trimmed).map_err(|e| e.to_string())?;

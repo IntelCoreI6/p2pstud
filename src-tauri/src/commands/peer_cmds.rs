@@ -549,6 +549,13 @@ pub async fn reconnect_swarm(app: AppHandle, state: State<'_, AppState>) -> Resu
                         }
                     }
                 }
+                // SECURITY (AUDIT-11): Strip direct IP:port addresses on Campus/Privacy Shield
+                // before syncing OR dialing the blob protocol.
+                let addr = crate::p2p::network_profile::sanitize_endpoint_addr(
+                    &state.db,
+                    addr,
+                    engine.endpoint.addr().relay_urls().cloned(),
+                );
                 let _ = sync_catalog_with_peer(
                     &engine.endpoint,
                     &state.db,

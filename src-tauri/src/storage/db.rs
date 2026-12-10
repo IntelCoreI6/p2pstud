@@ -262,13 +262,13 @@ pub fn is_matching_node_id(id1: &str, id2: &str) -> bool {
     }
 }
 
-/// Convert any base32 or hex NodeId string into its canonical hex representation.
+/// Convert any base32 or hex NodeId string into its canonical lowercase hex representation.
 pub fn to_canonical_node_id(input: &str) -> String {
     let trimmed = input.trim();
     if let Ok(id) = trimmed.parse::<iroh::EndpointId>() {
         id.to_string()
     } else {
-        trimmed.to_string()
+        trimmed.to_ascii_lowercase()
     }
 }
 

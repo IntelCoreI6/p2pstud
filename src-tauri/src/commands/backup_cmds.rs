@@ -41,7 +41,7 @@ pub struct UpdateDownloadProgress {
 
 /// Prompt native save dialog for exporting workspace backup archive.
 #[tauri::command]
-pub async fn pick_backup_save_dialog() -> Result<Option<String>, String> {
+pub async fn pick_backup_save_dialog(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let now = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let default_name = format!("p2pstud_backup_{now}.zip");
     let file = rfd::AsyncFileDialog::new()
@@ -51,19 +51,31 @@ pub async fn pick_backup_save_dialog() -> Result<Option<String>, String> {
         .save_file()
         .await;
 
-    Ok(file.map(|h| h.path().to_string_lossy().to_string()))
+    if let Some(h) = file {
+        let p = h.path().to_string_lossy().to_string();
+        state.approve_write_path(&p);
+        Ok(Some(p))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Prompt native file dialog for selecting a backup ZIP archive to restore.
 #[tauri::command]
-pub async fn pick_backup_restore_dialog() -> Result<Option<String>, String> {
+pub async fn pick_backup_restore_dialog(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let file = rfd::AsyncFileDialog::new()
         .add_filter("ZIP Archives", &["zip"])
         .set_title("Select Workspace Backup ZIP to Restore")
         .pick_file()
         .await;
 
-    Ok(file.map(|h| h.path().to_string_lossy().to_string()))
+    if let Some(h) = file {
+        let p = h.path().to_string_lossy().to_string();
+        state.approve_read_path(&p);
+        Ok(Some(p))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Create a secure backup ZIP of identity and SQLite database only (no large blobs).
@@ -79,6 +91,9 @@ pub async fn export_app_backup(
     if dest_path.contains("..") {
         return Err("Directory traversal '..' detected in destination path".to_string());
     }
+    if Path::new(&dest_path).is_absolute() && !state.consume_approved_write_path(&dest_path) {
+        return Err("Security restriction: Folder export destination must be selected via the native save dialog.".to_string());
+    }
 
     let data_dir = app
         .path()
@@ -93,6 +108,10 @@ pub async fn export_app_backup(
     }
 
     let dest = if Path::new(&dest_path).is_absolute() {
+        // SECURITY (AUDIT-09): Absolute backup export destinations must come from the native save dialog.
+        if !state.consume_approved_write_path(&dest_path) {
+            return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
+        }
         PathBuf::from(&dest_path)
     } else {
         let file_name = Path::new(&dest_path)
@@ -154,6 +173,10 @@ pub async fn restore_app_backup(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    // SECURITY (AUDIT-09): Backup archive to restore must come from the native open dialog.
+    if !state.consume_approved_read_path(&file_path) {
+        return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
+    }
     let path = Path::new(&file_path);
     if !path.exists() || !path.is_file() {
         return Err(format!("Backup file '{file_path}' does not exist"));
@@ -249,13 +272,20 @@ pub async fn restore_app_backup(
             .map_err(|e| format!("Failed to write restored iroh_secret.key: {e}"))?;
     }
 
+    // SECURITY (AUDIT-03): Strip untrusted updater and custom storage directory keys from
+    // restored backups so a crafted backup archive cannot hijack updates or redirect blob storage.
+    clear_all_untrusted_restored_settings(&state.db);
+
     tracing::info!("Workspace backup successfully restored");
     Ok("Backup restored successfully. Please restart the application to reload the restored catalog and identity.".to_string())
 }
 
 /// Prompt native save dialog for exporting a virtual folder as a ZIP archive.
 #[tauri::command]
-pub async fn pick_folder_export_save_dialog(default_name: Option<String>) -> Result<Option<String>, String> {
+pub async fn pick_folder_export_save_dialog(
+    default_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let name = default_name.unwrap_or_else(|| "folder_export.zip".to_string());
     let file = rfd::AsyncFileDialog::new()
         .add_filter("ZIP Archives", &["zip"])
@@ -264,7 +294,13 @@ pub async fn pick_folder_export_save_dialog(default_name: Option<String>) -> Res
         .save_file()
         .await;
 
-    Ok(file.map(|h| h.path().to_string_lossy().to_string()))
+    if let Some(h) = file {
+        let p = h.path().to_string_lossy().to_string();
+        state.approve_write_path(&p);
+        Ok(Some(p))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Calculate how many files in a folder are cached locally vs need to be fetched from peers.
@@ -356,6 +392,10 @@ pub async fn export_folder_zip(
     let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
 
     let dest = if Path::new(&dest_path).is_absolute() {
+        // SECURITY (AUDIT-09): Absolute backup export destinations must come from the native save dialog.
+        if !state.consume_approved_write_path(&dest_path) {
+            return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
+        }
         PathBuf::from(&dest_path)
     } else {
         let file_name = Path::new(&dest_path)
@@ -411,6 +451,7 @@ pub async fn export_folder_zip(
     }
 
     zip.finish().map_err(|e| format!("Failed to finalize export ZIP: {e}"))?;
+    let _ = crate::commands::file_cmds::attach_windows_zone_identifier(&dest);
     Ok(())
 }
 
@@ -449,28 +490,73 @@ fn clear_staged_update_settings(db: &Database) {
     let _ = db.delete_setting("update_installer_hash");
 }
 
-/// Reject update URLs that are not HTTPS GitHub-hosted release assets.
+/// Clear all updater and custom storage path settings after restoring an untrusted backup (AUDIT-03).
+fn clear_all_untrusted_restored_settings(db: &Database) {
+    clear_staged_update_settings(db);
+    for key in [
+        "update_download_url",
+        "update_asset_name",
+        "update_asset_size",
+        "update_target_version",
+        "custom_blob_dir",
+    ] {
+        let _ = db.delete_setting(key);
+    }
+}
+
+/// Reject update URLs that are not HTTPS release downloads from the official p2pstud GitHub repo (AUDIT-03).
 fn validate_update_download_url(raw: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid update URL: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("Update URL must use HTTPS".to_string());
     }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err("Update URL must not contain credentials".to_string());
+    }
     match parsed.host_str() {
-        Some("github.com") => Ok(parsed),
-        Some(host) if host.ends_with(".githubusercontent.com") => Ok(parsed),
+        Some("github.com") => {
+            if !parsed.path().starts_with("/warior456/p2pstud/releases/download/") {
+                return Err(format!(
+                    "Refusing to download update from untrusted GitHub path: {}",
+                    parsed.path()
+                ));
+            }
+            if parsed.path().split('/').any(|seg| seg == "..") {
+                return Err("Update URL path contains traversal segment".to_string());
+            }
+            Ok(parsed)
+        }
         Some(host) => Err(format!("Refusing to download update from untrusted host: {host}")),
         None => Err("Update URL has no host".to_string()),
+    }
+}
+
+/// Validate redirect hops during update download (allows GitHub CDN release-asset hosts only).
+fn validate_update_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    match url.host_str() {
+        Some("github.com") => url.path().starts_with("/warior456/p2pstud/releases/download/"),
+        Some("objects.githubusercontent.com") | Some("release-assets.githubusercontent.com") => true,
+        _ => false,
     }
 }
 
 /// Reduce a GitHub release asset name to a safe bare file name.
 fn sanitize_update_asset_name(raw: &str) -> Option<String> {
     let name = Path::new(raw.trim()).file_name()?.to_string_lossy().to_string();
+    let name = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     if name.is_empty() || name == "." || name == ".." {
         return None;
     }
     let invalid = name.chars().any(|c| {
-        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        c.is_control()
+            || crate::storage::path_utils::BIDI_CONTROL_CHARS.contains(&c)
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '\'' | '`' | '$' | ';' | '<' | '>' | '|'
+            )
     });
     if invalid {
         None
@@ -850,8 +936,22 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
         }
     }
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading update");
+        }
+        if !validate_update_redirect_url(attempt.url()) {
+            let host = attempt.url().host_str().unwrap_or("<none>").to_string();
+            return attempt.error(format!(
+                "Refusing update redirect to untrusted URL: {host}"
+            ));
+        }
+        attempt.follow()
+    });
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -1007,7 +1107,8 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
             .trim_start_matches(r"\\?\")
             .replace('\'', "''");
 
-        let script = if installer_path_str.ends_with(".msi") {
+        let lower_installer = clean_installer_str.to_lowercase();
+        let script = if lower_installer.ends_with(".msi") {
             format!(
                 "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
                  Clear-Host; \
@@ -1032,7 +1133,7 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                  if (Test-Path $target) {{ Write-Host \"Relaunching $target...\" -ForegroundColor Green; Start-Process -FilePath $target }}",
                 clean_installer_str
             )
-        } else if installer_path_str.to_lowercase().ends_with("-setup.exe") {
+        } else if lower_installer.ends_with("-setup.exe") {
             format!(
                 "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
                  Clear-Host; \
@@ -1126,24 +1227,45 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
 
     #[cfg(target_os = "macos")]
     {
-        if installer_path_str.ends_with(".tar.gz") || installer_path_str.ends_with(".tgz") {
+        let lower_installer = canonical_installer.to_string_lossy().to_lowercase();
+        if lower_installer.ends_with(".tar.gz") || lower_installer.ends_with(".tgz") {
             let _ = std::process::Command::new("tar")
-                .args(["-xzf", &installer_path_str, "-C", "/Applications"])
+                .arg("-xzf")
+                .arg(&canonical_installer)
+                .args(["-C", "/Applications"])
                 .status();
             let _ = std::process::Command::new("open")
                 .arg("/Applications/p2pstud.app")
                 .spawn();
-        } else if installer_path_str.ends_with(".dmg") {
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!(
-                    "hdiutil attach -nobrowse '{0}' -mountpoint /tmp/p2pstud_mount && cp -R /tmp/p2pstud_mount/p2pstud.app /Applications/ && hdiutil detach /tmp/p2pstud_mount && open /Applications/p2pstud.app",
-                    installer_path_str
-                ))
-                .spawn();
+        } else if lower_installer.ends_with(".dmg") {
+            // SECURITY (AUDIT-03): Avoid `sh -c` string interpolation and fixed `/tmp` mountpoint.
+            if let Ok(mount_dir) = tempfile::TempDir::new() {
+                let attach_ok = std::process::Command::new("hdiutil")
+                    .args(["attach", "-nobrowse"])
+                    .arg(&canonical_installer)
+                    .arg("-mountpoint")
+                    .arg(mount_dir.path())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if attach_ok {
+                    let _ = std::process::Command::new("cp")
+                        .arg("-R")
+                        .arg(mount_dir.path().join("p2pstud.app"))
+                        .arg("/Applications/")
+                        .status();
+                    let _ = std::process::Command::new("hdiutil")
+                        .arg("detach")
+                        .arg(mount_dir.path())
+                        .status();
+                    let _ = std::process::Command::new("open")
+                        .arg("/Applications/p2pstud.app")
+                        .spawn();
+                }
+            }
         } else {
             let _ = std::process::Command::new("open")
-                .arg(&installer_path)
+                .arg(&canonical_installer)
                 .spawn();
         }
         clear_staged_update_settings(&state.db);
@@ -1153,23 +1275,25 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
     #[cfg(target_os = "linux")]
     {
         let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("p2pstud"));
-        if installer_path_str.ends_with(".appimage") {
+        let lower_installer = canonical_installer.to_string_lossy().to_lowercase();
+        if lower_installer.ends_with(".appimage") {
             let _ = std::process::Command::new("chmod")
                 .arg("+x")
-                .arg(&installer_path)
+                .arg(&canonical_installer)
                 .status();
-            let _ = std::process::Command::new(&installer_path).spawn();
-        } else if installer_path_str.ends_with(".deb") {
+            let _ = std::process::Command::new(&canonical_installer).spawn();
+        } else if lower_installer.ends_with(".deb") {
             let _ = std::process::Command::new("pkexec")
-                .args(["dpkg", "-i", &installer_path_str])
+                .args(["dpkg", "-i"])
+                .arg(&canonical_installer)
                 .spawn();
         } else {
             // Direct standalone binary replacement
             let _ = std::process::Command::new("chmod")
                 .arg("+x")
-                .arg(&installer_path)
+                .arg(&canonical_installer)
                 .status();
-            let _ = std::fs::copy(&installer_path, &current_exe);
+            let _ = std::fs::copy(&canonical_installer, &current_exe);
             let _ = std::process::Command::new(&current_exe).spawn();
         }
         clear_staged_update_settings(&state.db);
@@ -1208,4 +1332,64 @@ pub async fn confirm_app_exit(
         std::process::exit(0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn audit_03_update_url_pinned_to_official_repo() {
+        assert!(validate_update_download_url(
+            "https://github.com/warior456/p2pstud/releases/download/v0.1.59/p2pstud_0.1.59_x64-setup.exe"
+        )
+        .is_ok());
+
+        // Reject other GitHub repositories
+        assert!(validate_update_download_url(
+            "https://github.com/attacker/evil/releases/download/v1.0/malware.exe"
+        )
+        .is_err());
+
+        // Reject arbitrary githubusercontent URLs as initial download URL
+        assert!(validate_update_download_url(
+            "https://raw.githubusercontent.com/attacker/evil/main/payload.exe"
+        )
+        .is_err());
+
+        // Reject HTTP
+        assert!(validate_update_download_url(
+            "http://github.com/warior456/p2pstud/releases/download/v0.1.59/p2pstud.exe"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn audit_03_sanitize_update_asset_name_blocks_shell_metachars() {
+        assert_eq!(
+            sanitize_update_asset_name("p2pstud_0.1.59_x64-setup.exe").as_deref(),
+            Some("p2pstud_0.1.59_x64-setup.exe")
+        );
+        assert!(sanitize_update_asset_name("evil'$(id).dmg").is_none());
+        assert!(sanitize_update_asset_name("evil`whoami`.dmg").is_none());
+        assert!(sanitize_update_asset_name("evil;rm.dmg").is_none());
+    }
+
+    #[test]
+    fn audit_03_clear_untrusted_restored_settings() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        db.set_setting("update_download_url", "https://evil.example/a.exe").unwrap();
+        db.set_setting("update_installer_path", "/tmp/evil.exe").unwrap();
+        db.set_setting("update_installer_hash", "deadbeef").unwrap();
+        db.set_setting("custom_blob_dir", "/etc").unwrap();
+
+        clear_all_untrusted_restored_settings(&db);
+
+        assert!(db.get_setting("update_download_url").unwrap().is_none());
+        assert!(db.get_setting("update_installer_path").unwrap().is_none());
+        assert!(db.get_setting("update_installer_hash").unwrap().is_none());
+        assert!(db.get_setting("custom_blob_dir").unwrap().is_none());
+    }
 }

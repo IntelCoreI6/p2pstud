@@ -141,25 +141,35 @@ pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
     const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
     const RESERVED_NAMES: &[&str] = &[
         "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
 
+    let mut clean_parts = Vec::with_capacity(parts.len());
     for segment in &parts {
-        let seg = segment.trim();
-        if seg == "." || seg == ".." {
+        let raw_seg = segment.trim();
+        if raw_seg == "." || raw_seg == ".." {
             bail!("directory traversal '..' detected in path");
         }
-        if seg.chars().any(|c| FORBIDDEN_CHARS.contains(&c) || c.is_control()) {
+        // Strip trailing dots and whitespace to prevent Windows CreateFileW extension/MotW bypasses (AUDIT-02).
+        let seg = raw_seg.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("invalid path component '{raw_seg}'");
+        }
+        if seg
+            .chars()
+            .any(|c| FORBIDDEN_CHARS.contains(&c) || c.is_control() || BIDI_CONTROL_CHARS.contains(&c))
+        {
             bail!("invalid characters in path component '{seg}'");
         }
-        let base_name = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        let base_name = seg.split('.').next().unwrap_or(seg).trim().to_ascii_uppercase();
         if RESERVED_NAMES.contains(&base_name.as_str()) {
             bail!("reserved system filename '{seg}' not permitted");
         }
+        clean_parts.push(seg);
     }
 
-    Ok(parts.join("/"))
+    Ok(clean_parts.join("/"))
 }
 
 /// Normalize and validate a virtual file path component for cross-platform safety.
@@ -204,7 +214,11 @@ pub fn normalize_virtual_path(input: &str, folder_sibling_names: &[&str]) -> Res
     // 6. Strip leading and trailing whitespace and dots from each path component
     let mut normalized_components = Vec::new();
     for comp in raw_components {
-        let cleaned = comp.trim().trim_matches('.');
+        let trimmed = comp.trim();
+        if trimmed == ".." {
+            return Err("Directory traversal '..' is not allowed".to_string());
+        }
+        let cleaned = trimmed.trim_matches(|c: char| c == '.' || c.is_whitespace());
         if cleaned.is_empty() {
             continue;
         }
@@ -215,17 +229,18 @@ pub fn normalize_virtual_path(input: &str, folder_sibling_names: &[&str]) -> Res
         return Err("Path contains no valid components".to_string());
     }
 
-    // 4. Check Windows reserved device names on the last component
+    // 4. Check Windows reserved device names on every component (including stems with spaces before dots)
     const RESERVED_NAMES: &[&str] = &[
         "CON", "PRN", "AUX", "NUL",
         "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
 
-    let last_comp = normalized_components.last().unwrap();
-    let base_name = last_comp.split('.').next().unwrap_or(last_comp).to_ascii_uppercase();
-    if RESERVED_NAMES.contains(&base_name.as_str()) {
-        return Err(format!("Reserved system device name '{last_comp}' is not allowed"));
+    for comp in &normalized_components {
+        let base_name = comp.split('.').next().unwrap_or(comp).trim().to_ascii_uppercase();
+        if RESERVED_NAMES.contains(&base_name.as_str()) {
+            return Err(format!("Reserved system device name '{comp}' is not allowed"));
+        }
     }
 
     let normalized_path = normalized_components.join("/");
@@ -270,15 +285,28 @@ pub fn calculate_dir_size(path: &Path) -> u64 {
     total
 }
 
+/// Validate that a blob hash is strictly a 64-character ASCII hexadecimal BLAKE3 digest.
+/// Rejects path separators, traversal sequences, whitespace, and malformed strings.
+pub fn is_valid_blob_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Remove physical blob files (.data, .obao4, .sizes4, .bitfield) from disk.
 pub fn delete_blob_files_from_disk(blob_dir: &Path, hash: &str) {
+    if !is_valid_blob_hash(hash) {
+        tracing::warn!(hash = %hash, "Refusing to delete disk blob files for invalid hash");
+        return;
+    }
     let extensions = ["data", "obao4", "sizes4", "bitfield"];
     let data_dir = blob_dir.join("data");
     for ext in extensions {
-        let p1 = data_dir.join(format!("{hash}.{ext}"));
-        let _ = std::fs::remove_file(p1);
-        let p2 = blob_dir.join(format!("{hash}.{ext}"));
-        let _ = std::fs::remove_file(p2);
+        let file_name = format!("{hash}.{ext}");
+        if let Ok(p1) = safe_join(&data_dir, &file_name) {
+            let _ = std::fs::remove_file(p1);
+        }
+        if let Ok(p2) = safe_join(blob_dir, &file_name) {
+            let _ = std::fs::remove_file(p2);
+        }
     }
 }
 
@@ -509,5 +537,35 @@ mod tests {
         let redacted_linux = redact_sensitive_path(linux);
         assert!(!redacted_linux.contains("charlie"));
         assert!(redacted_linux.contains("[USER]"));
+    }
+
+    #[test]
+    fn audit_01_delete_blob_files_rejects_traversal_hash() {
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim.data");
+        std::fs::write(&victim, b"important").unwrap();
+        let blobs = dir.path().join("blobs");
+        std::fs::create_dir_all(blobs.join("data")).unwrap();
+
+        assert!(!is_valid_blob_hash("../victim"));
+        assert!(!is_valid_blob_hash("./0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        delete_blob_files_from_disk(&blobs, "../victim");
+        assert!(victim.exists(), "Traversal hash must never delete files outside blob_dir");
+    }
+
+    #[test]
+    fn audit_02_and_09_trailing_dots_and_reserved_stems() {
+        // Trailing dots and spaces stripped so Windows CreateFileW cannot bypass extension checks
+        assert_eq!(sanitize_virtual_path("payload.exe.").unwrap(), "payload.exe");
+        assert_eq!(sanitize_virtual_path("folder./payload.exe.  ").unwrap(), "folder/payload.exe");
+        assert!(sanitize_virtual_path("...").is_err());
+
+        // Space before dot on reserved device names and COM0/LPT0
+        assert!(sanitize_virtual_path("CON .txt").is_err());
+        assert!(sanitize_virtual_path("COM0.pdf").is_err());
+        assert!(sanitize_virtual_path("LPT0").is_err());
+        assert!(normalize_virtual_path("COM0/notes.txt", &[]).is_err());
+        assert!(normalize_virtual_path("CON .txt", &[]).is_err());
+        assert!(normalize_virtual_path("folder/../escape.txt", &[]).is_err());
     }
 }

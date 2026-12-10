@@ -150,6 +150,9 @@ pub fn is_blob_blocked(db: &Database, hash: &str) -> Result<bool> {
 
 /// Block a blob locally, purge it from local_blobs, and delete its physical files from disk.
 pub fn block_blob(db: &Database, hash: &str, reason: Option<&str>) -> Result<()> {
+    if !crate::storage::path_utils::is_valid_blob_hash(hash) {
+        anyhow::bail!("Invalid blob hash: expected 64-character hex BLAKE3 digest");
+    }
     let now = now_unix();
     {
         let conn = db.lock();
@@ -228,6 +231,15 @@ pub fn record_deletion_tombstone_local(db: &Database, tombstone: &DeletionTombst
 }
 
 pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombstone, is_local_origin: bool) -> Result<bool> {
+    // 0. Validate hash is strictly a 64-char hex BLAKE3 digest (prevents path traversal / arbitrary file deletion, AUDIT-01)
+    if !crate::storage::path_utils::is_valid_blob_hash(&tombstone.hash) {
+        tracing::warn!(
+            hash = %tombstone.hash,
+            "Rejected deletion tombstone with invalid blob hash"
+        );
+        return Ok(false);
+    }
+
     // 1. Verify cryptographic Ed25519 signature
     if !tombstone.verify() {
         tracing::warn!(
@@ -239,16 +251,36 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
     }
 
     // 2. If the file is known locally and this is a remote tombstone from the network,
-    // verify that the tombstone owner matches the known owner to prevent deletion spoofing.
+    // verify pinned immunity and that the tombstone owner matches the known non-null owner.
+    let mut had_local_blob = false;
     if !is_local_origin {
         if let Ok(Some(existing)) = get_blob(db, &tombstone.hash) {
-            if let Some(ref known_owner) = existing.owner_node_id {
-                if !crate::storage::db::is_matching_node_id(known_owner, &tombstone.owner_node_id) {
+            had_local_blob = true;
+            if existing.is_pinned {
+                tracing::warn!(
+                    hash = %tombstone.hash,
+                    signer = %tombstone.owner_node_id,
+                    "Rejected remote deletion tombstone: blob is locally pinned"
+                );
+                return Ok(false);
+            }
+            match existing.owner_node_id {
+                Some(ref known_owner) => {
+                    if !crate::storage::db::is_matching_node_id(known_owner, &tombstone.owner_node_id) {
+                        tracing::warn!(
+                            hash = %tombstone.hash,
+                            known_owner = %known_owner,
+                            signer = %tombstone.owner_node_id,
+                            "Rejected deletion tombstone: signer is not the registered owner of this file"
+                        );
+                        return Ok(false);
+                    }
+                }
+                None => {
                     tracing::warn!(
                         hash = %tombstone.hash,
-                        known_owner = %known_owner,
                         signer = %tombstone.owner_node_id,
-                        "Rejected deletion tombstone: signer is not the registered owner of this file"
+                        "Rejected remote deletion tombstone: blob has no registered owner"
                     );
                     return Ok(false);
                 }
@@ -278,9 +310,11 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
     // 4. Remove blob metadata from local_blobs tracker
     delete_blob(db, &tombstone.hash)?;
 
-    // 5. Physically delete cached files from disk
-    let blob_dir = db.resolve_blob_dir();
-    crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &tombstone.hash);
+    // 5. Physically delete cached files from disk only for local origin or previously known local blobs
+    if is_local_origin || had_local_blob {
+        let blob_dir = db.resolve_blob_dir();
+        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &tombstone.hash);
+    }
 
     tracing::info!(hash = %tombstone.hash, owner = %tombstone.owner_node_id, "Applied verified deletion tombstone");
     Ok(true)
@@ -501,11 +535,12 @@ pub fn evaluate_deletion_schedule(db: &Database, hash: &str) -> Result<DeletionS
 
 /// Cast a vote to delete a file. Automatically triggers schedule evaluation.
 pub fn cast_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
+    let canon_voter = crate::storage::db::to_canonical_node_id(voter_node_id);
     {
         let conn = db.lock();
         conn.execute(
             "INSERT OR IGNORE INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)",
-            params![hash, voter_node_id, now_unix()],
+            params![hash, canon_voter, now_unix()],
         )?;
     }
     let _ = evaluate_deletion_schedule(db, hash);
@@ -520,11 +555,12 @@ pub fn cast_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Resul
 
 /// Retract a delete vote. Automatically recalculates deletion schedule.
 pub fn remove_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
+    let canon_voter = crate::storage::db::to_canonical_node_id(voter_node_id);
     {
         let conn = db.lock();
         conn.execute(
             "DELETE FROM file_delete_votes WHERE hash = ?1 AND voter_node_id = ?2",
-            params![hash, voter_node_id],
+            params![hash, canon_voter],
         )?;
     }
     let _ = evaluate_deletion_schedule(db, hash);
@@ -539,11 +575,12 @@ pub fn remove_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Res
 
 /// Cast a vote to KEEP / DEFEND a file against deletion. Automatically triggers schedule evaluation.
 pub fn cast_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
+    let canon_voter = crate::storage::db::to_canonical_node_id(voter_node_id);
     {
         let conn = db.lock();
         conn.execute(
             "INSERT OR IGNORE INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)",
-            params![hash, voter_node_id, now_unix()],
+            params![hash, canon_voter, now_unix()],
         )?;
     }
     let _ = evaluate_deletion_schedule(db, hash);
@@ -558,11 +595,12 @@ pub fn cast_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<
 
 /// Retract a keep vote. Automatically recalculates deletion schedule.
 pub fn remove_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
+    let canon_voter = crate::storage::db::to_canonical_node_id(voter_node_id);
     {
         let conn = db.lock();
         conn.execute(
             "DELETE FROM file_keep_votes WHERE hash = ?1 AND voter_node_id = ?2",
-            params![hash, voter_node_id],
+            params![hash, canon_voter],
         )?;
     }
     let _ = evaluate_deletion_schedule(db, hash);
@@ -653,7 +691,7 @@ pub fn upsert_blob(
     is_pinned: bool,
     owner_node_id: Option<&str>,
 ) -> Result<()> {
-    upsert_blob_internal(db, hash, name, size_bytes, is_pinned, owner_node_id, true)
+    upsert_blob_internal(db, hash, name, size_bytes, is_pinned, owner_node_id, true, None)
 }
 
 /// Insert or update a blob that exists only in the remote catalog.
@@ -669,9 +707,23 @@ pub fn upsert_catalog_blob(
     is_pinned: bool,
     owner_node_id: Option<&str>,
 ) -> Result<()> {
-    upsert_blob_internal(db, hash, name, size_bytes, is_pinned, owner_node_id, false)
+    upsert_blob_internal(db, hash, name, size_bytes, is_pinned, owner_node_id, false, None)
 }
 
+/// Insert or update a remote catalog blob with authenticated `sender_peer_id` enforcement (AUDIT-05).
+/// Existing `name`, `size_bytes`, and `owner_node_id` are never overwritten by non-owners.
+pub fn upsert_remote_catalog_blob(
+    db: &Database,
+    hash: &str,
+    name: Option<&str>,
+    size_bytes: u64,
+    owner_node_id: Option<&str>,
+    sender_peer_id: Option<&str>,
+) -> Result<()> {
+    upsert_blob_internal(db, hash, name, size_bytes, false, owner_node_id, false, sender_peer_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upsert_blob_internal(
     db: &Database,
     hash: &str,
@@ -680,6 +732,7 @@ fn upsert_blob_internal(
     is_pinned: bool,
     owner_node_id: Option<&str>,
     locally_present: bool,
+    sender_peer_id: Option<&str>,
 ) -> Result<()> {
     // If this file has been locally blocked by the user, ignore all upsert attempts
     if is_blob_blocked(db, hash)? {
@@ -743,6 +796,18 @@ fn upsert_blob_internal(
         .optional()?;
 
     if let Some((existing_name, existing_size, existing_pinned, existing_owner, existing_written)) = existing_info {
+        // SECURITY (AUDIT-05): For remote catalog sync writes, never allow a non-owner peer
+        // to rename an existing blob, corrupt its size_bytes, or claim a NULL owner_node_id.
+        if !locally_present {
+            let sender_is_existing_owner = match (sender_peer_id, existing_owner.as_deref()) {
+                (Some(s), Some(eo)) => crate::storage::db::is_matching_node_id(s, eo),
+                _ => false,
+            };
+            if !sender_is_existing_owner {
+                return Ok(());
+            }
+        }
+
         let name_matches = match (name, existing_name.as_deref()) {
             (None, _) => true,
             (Some(n), Some(en)) => n == en,
@@ -1144,19 +1209,20 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
     if ![-1, 0, 1].contains(&rating) {
         anyhow::bail!("Rating must be -1, 0, or 1");
     }
+    let canon_voter = crate::storage::db::to_canonical_node_id(voter_node_id);
     let now = now_unix();
     let conn = db.lock();
     if rating == 0 {
         conn.execute(
             "DELETE FROM file_ratings WHERE hash = ?1 AND voter_node_id = ?2",
-            params![hash, voter_node_id],
+            params![hash, canon_voter],
         )?;
     } else {
         conn.execute(
             "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
              VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(hash, voter_node_id) DO UPDATE SET rating = excluded.rating, voted_at = excluded.voted_at",
-            params![hash, voter_node_id, rating, now],
+            params![hash, canon_voter, rating, now],
         )?;
     }
 
@@ -1263,11 +1329,12 @@ pub fn report_dangerous(
     reporter_node_id: &str,
     reason: Option<&str>,
 ) -> Result<QuarantineStatus> {
+    let canon_reporter = crate::storage::db::to_canonical_node_id(reporter_node_id);
     let now = now_unix();
     let conn = db.lock();
     conn.execute(
         "INSERT OR REPLACE INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES(?1, ?2, ?3, ?4)",
-        params![hash, reporter_node_id, now, reason],
+        params![hash, canon_reporter, now, reason],
     )?;
 
     // Check distinct reports within the last 1 hour (3600 seconds)
@@ -1276,6 +1343,21 @@ pub fn report_dangerous(
         params![hash, now],
         |r| r.get(0),
     )?;
+
+    // SECURITY (AUDIT-04): Locally pinned files are immune to remote quarantine lockout.
+    let is_pinned: bool = conn
+        .query_row(
+            "SELECT is_pinned FROM local_blobs WHERE hash = ?1",
+            params![hash],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .unwrap_or(false);
+    if is_pinned {
+        return Ok(QuarantineStatus {
+            is_quarantined: false,
+            report_count: count as u32,
+        });
+    }
 
     // Anti-Sybil Defense (VULN-03): Check existing community keep votes or stars
     let keep_votes: i64 = conn
@@ -1372,13 +1454,21 @@ pub fn get_quarantine_info(db: &Database, hash: &str) -> Result<QuarantineInfo> 
     })
 }
 
+/// Escape SQLite `LIKE` wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'` (AUDIT-06).
+fn escape_sql_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 /// Verify folder is empty before deletion.
 pub fn check_folder_empty(db: &Database, virtual_path: &str) -> Result<()> {
     let conn = db.lock();
-    let clean = virtual_path.trim().trim_matches('/');
-    let prefix = format!("{clean}/%");
+    let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
+    let prefix = format!("{}/%", escape_sql_like(&clean));
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM local_blobs WHERE name LIKE ?1",
+        "SELECT COUNT(*) FROM local_blobs WHERE name LIKE ?1 ESCAPE '\\'",
         params![prefix],
         |r| r.get(0),
     )?;
@@ -1390,7 +1480,7 @@ pub fn check_folder_empty(db: &Database, virtual_path: &str) -> Result<()> {
 
 /// Create and persist a virtual folder, along with its parent segments.
 pub fn create_virtual_folder(db: &Database, virtual_path: &str) -> Result<()> {
-    let clean = virtual_path.trim().replace('\\', "/");
+    let clean = crate::storage::path_utils::sanitize_virtual_path(virtual_path)?;
     let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return Ok(());
@@ -1435,9 +1525,9 @@ pub fn delete_virtual_folder(db: &Database, virtual_path: &str) -> Result<()> {
 pub fn delete_virtual_folder_cascade(db: &Database, virtual_path: &str) -> Result<()> {
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
     let conn = db.lock();
-    let subfolder_prefix = format!("{clean}/%");
+    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
     conn.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2",
+        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
         params![clean, subfolder_prefix],
     )?;
     Ok(())
@@ -1453,7 +1543,7 @@ pub fn delete_virtual_folder_recursive(
 ) -> Result<(Vec<String>, Vec<DeletionTombstone>)> {
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
     let exact_match = clean.clone();
-    let subfolder_prefix = format!("{clean}/%");
+    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
 
     let mut deleted_hashes = Vec::new();
     let mut tombstones = Vec::new();
@@ -1462,7 +1552,7 @@ pub fn delete_virtual_folder_recursive(
     {
         let conn = db.lock();
         let mut stmt = conn.prepare(
-            "SELECT hash, name, owner_node_id FROM local_blobs WHERE name = ?1 OR name LIKE ?2",
+            "SELECT hash, name, owner_node_id FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
         )?;
         let rows = stmt.query_map(params![exact_match, subfolder_prefix], |r| {
             Ok((
@@ -2228,7 +2318,7 @@ mod tests {
     #[test]
     fn test_block_and_unblock_blob() {
         let (_dir, db) = make_db();
-        let hash = "hash_to_block_123";
+        let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
         // 1. Initially upsert a file
         upsert_blob(&db, hash, Some("suspicious_file.pdf"), 2048, false, Some("node1")).unwrap();
@@ -2259,5 +2349,106 @@ mod tests {
         // 5. Upsert works after unblock
         upsert_blob(&db, hash, Some("reinstated_file.pdf"), 2048, false, Some("node1")).unwrap();
         assert!(get_blob(&db, hash).unwrap().is_some());
+
+        // AUDIT-01: Invalid / traversal hash must be rejected by block_blob
+        assert!(block_blob(&db, "../escape", None).is_err());
+    }
+
+    #[test]
+    fn audit_01_tombstone_rejects_traversal_pinned_and_ownerless() {
+        let (_dir, db) = make_db();
+        let owner_sk = iroh::SecretKey::generate();
+        let owner_id = owner_sk.public().to_string();
+
+        // 1. Traversal hash rejected even with valid signature
+        let bad_t = DeletionTombstone::create_signed(
+            "../../etc/passwd".to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_sk,
+        );
+        assert!(bad_t.verify());
+        assert!(!record_deletion_tombstone(&db, &bad_t).unwrap());
+
+        // 2. Pinned blob is immune to remote tombstones
+        let pinned_hash = "1111111111111111111111111111111111111111111111111111111111111111";
+        upsert_blob(&db, pinned_hash, Some("pinned.pdf"), 100, true, Some(&owner_id)).unwrap();
+        let pinned_t = DeletionTombstone::create_signed(
+            pinned_hash.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_sk,
+        );
+        assert!(!record_deletion_tombstone(&db, &pinned_t).unwrap());
+        assert!(get_blob(&db, pinned_hash).unwrap().is_some());
+
+        // 3. Ownerless blob cannot be deleted by remote tombstone
+        let ownerless_hash = "2222222222222222222222222222222222222222222222222222222222222222";
+        upsert_blob(&db, ownerless_hash, Some("legacy.pdf"), 100, false, None).unwrap();
+        let ownerless_t = DeletionTombstone::create_signed(
+            ownerless_hash.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_sk,
+        );
+        assert!(!record_deletion_tombstone(&db, &ownerless_t).unwrap());
+        assert!(get_blob(&db, ownerless_hash).unwrap().is_some());
+    }
+
+    #[test]
+    fn audit_04_canonical_votes_and_pinned_quarantine_immunity() {
+        let (_dir, db) = make_db();
+        let hash = "3333333333333333333333333333333333333333333333333333333333333333";
+        upsert_blob(&db, hash, Some("exam.pdf"), 1024, true, Some("owner1")).unwrap();
+
+        // Case/whitespace variants of the same voter must deduplicate to 1 vote
+        assert_eq!(cast_delete_vote(&db, hash, "VoterA").unwrap(), 1);
+        assert_eq!(cast_delete_vote(&db, hash, "votera").unwrap(), 1);
+        assert_eq!(cast_delete_vote(&db, hash, "  VOTERA  ").unwrap(), 1);
+
+        // Pinned file must not be quarantined even with 5 distinct reports
+        for i in 0..6 {
+            let st = report_dangerous(&db, hash, &format!("peer_{i}"), Some("spam")).unwrap();
+            assert!(!st.is_quarantined, "Pinned blob must be immune to quarantine");
+        }
+    }
+
+    #[test]
+    fn audit_05_remote_upsert_blocks_non_owner_overwrite() {
+        let (_dir, db) = make_db();
+        let hash = "4444444444444444444444444444444444444444444444444444444444444444";
+        upsert_blob(&db, hash, Some("original.pdf"), 500, false, Some("owner_a")).unwrap();
+
+        // Non-owner attempts rename + size inflation via remote catalog sync
+        upsert_remote_catalog_blob(&db, hash, Some("hijacked.pdf"), 999_999_999, Some("attacker"), Some("attacker")).unwrap();
+        let rec = get_blob(&db, hash).unwrap().unwrap();
+        assert_eq!(rec.name.as_deref(), Some("original.pdf"));
+        assert_eq!(rec.size_bytes, 500);
+        assert_eq!(rec.owner_node_id.as_deref(), Some("owner_a"));
+
+        // Legacy ownerless blob cannot be claimed by a remote peer
+        let legacy_hash = "5555555555555555555555555555555555555555555555555555555555555555";
+        upsert_blob(&db, legacy_hash, Some("legacy.pdf"), 200, false, None).unwrap();
+        upsert_remote_catalog_blob(&db, legacy_hash, Some("claimed.pdf"), 200, Some("attacker"), Some("attacker")).unwrap();
+        let legacy = get_blob(&db, legacy_hash).unwrap().unwrap();
+        assert_eq!(legacy.name.as_deref(), Some("legacy.pdf"));
+        assert!(legacy.owner_node_id.is_none());
+    }
+
+    #[test]
+    fn audit_06_sql_like_wildcard_escaped_in_folder_ops() {
+        let (_dir, db) = make_db();
+        create_virtual_folder(&db, "Math/Week1").unwrap();
+        create_virtual_folder(&db, "Physics/Lab1").unwrap();
+
+        // Deleting folder named "%" must NOT wipe Math or Physics via SQL LIKE wildcard
+        delete_virtual_folder_cascade(&db, "%").unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(folders.contains(&"Math/Week1".to_string()));
+        assert!(folders.contains(&"Physics/Lab1".to_string()));
+
+        // Bidi/traversal rejected in create_virtual_folder
+        assert!(create_virtual_folder(&db, "../evil").is_err());
+        assert!(create_virtual_folder(&db, "dir_\u{202E}evil").is_err());
     }
 }
