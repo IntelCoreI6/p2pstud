@@ -12,10 +12,10 @@
 
 ## Live Status
 
-- **Current Version:** `v0.1.60`
-- **Last Completed Milestone:** Step 90 — Public Safety Iteration 9 (Remediated all remaining 10 Medium & Low audit findings `AUDIT-12`–`AUDIT-21`: fail-closed Campus stealth for unknown SSIDs & atomic transition flag + `blocking_read()`, actual FsStore byte accounting & streaming scarcity replication, `MarkdownEditor` class-stripping + link interception + `.txt` `<pre>` rendering + Tauri `on_navigation` guard, actual-byte/cumulative ZIP bomb ratio & `sanitize_virtual_path` in `export_folder_zip`, MotW warning logging, magic-byte EXIF stripping with multi-scan/post-EOI JPEG scanning & strict fail-closed error handling, network-scoped tombstones/receipts + `UNIQUE(signature)` migration 0020 + self-dealing/bounds checks, capped rendezvous HTTP reads/deduplication/ticket-ID verification & non-blocking LAN dials, removal of unused `tauri-plugin-shell`/`tauri-plugin-fs` + `"main"`-only capability scope, and `AnchorVoucher` trusted-anchor/network/TTL hardening).
+- **Current Version:** `v0.1.61`
+- **Last Completed Milestone:** Step 91 — Dependency Security Remediation (Upgraded `dompurify` `3.4.17` → `3.5.1` fixing Dependabot `#41` High & `#40` Moderate `SAFE_FOR_TEMPLATES` bypasses; upgraded `cookie` `0.18.2` → `0.18.4` fixing Dependabot `#39` Moderate `RUSTSEC-2026-0594`; upgraded `ws` via `npm audit fix` fixing `GHSA-37g9-w4hg-h9qr` High — `npm audit` now reports 0 vulnerabilities; verified `glib` `0.18.5` `#20` / `RUSTSEC-2024-0429` is an upstream Tauri v2 GTK3 transitive limitation unused by `p2pstud`).
 - **Build & Test Baseline:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (86 passed), `npm run test -- --run` (51 passed), and `npm run build` all passing.
-- **Next Action:** Ready for commit & release tag `v0.1.60`.
+- **Next Action:** Ready for commit & release tag `v0.1.61`.
 
 ---
 
