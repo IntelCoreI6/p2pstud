@@ -4,6 +4,7 @@
 // (Eduroam, university firewalls, coworking Wi-Fi with client isolation) where
 // local mDNS broadcast and raw BitTorrent UDP/DHT are blocked.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -181,6 +182,36 @@ pub fn start_swarm_rendezvous(
     });
 }
 
+/// Maximum bytes read from a single HTTP rendezvous poll response (AUDIT-19).
+const MAX_RENDEZVOUS_POLL_BYTES: usize = 256 * 1024;
+/// Maximum allowed past age (seconds) for a rendezvous announcement timestamp.
+pub const MAX_ANNOUNCEMENT_AGE_SECS: u64 = 300;
+/// Maximum allowed future clock skew (seconds) for a rendezvous announcement timestamp.
+pub const MAX_ANNOUNCEMENT_FUTURE_SKEW_SECS: u64 = 60;
+
+/// Validate announcement timestamp against past expiration and future skew without overflow (AUDIT-19).
+pub fn is_valid_announcement_timestamp(ts: u64, now: u64) -> bool {
+    ts.saturating_add(MAX_ANNOUNCEMENT_AGE_SECS) >= now
+        && ts <= now.saturating_add(MAX_ANNOUNCEMENT_FUTURE_SKEW_SECS)
+}
+
+/// Read an HTTP response body up to `max_bytes` to prevent memory exhaustion (AUDIT-19).
+async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 pub const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
     "https://ntfy.tedomum.fr",
     "https://ntfy.adminforge.de",
@@ -223,6 +254,7 @@ pub async fn run_rendezvous_cycle(
     let payload = serde_json::to_string(&announcement)?;
 
     let mut dials_attempted = 0usize;
+    let mut seen_peers: HashSet<String> = HashSet::new();
     const MAX_DIALS_PER_CYCLE: usize = 6; // Rate limiter prevents dial storms (VULN-04)
 
     for base in servers {
@@ -246,7 +278,7 @@ pub async fn run_rendezvous_cycle(
                 let poll_url = format!("{base_url}/{topic}/json?since=3m&poll=1");
                 if let Ok(poll_resp) = client.get(&poll_url).send().await {
                     if poll_resp.status().is_success() {
-                        let text = poll_resp.text().await.unwrap_or_default();
+                        let text = read_response_text_capped(poll_resp, MAX_RENDEZVOUS_POLL_BYTES).await;
                         for line in text.lines() {
                             if dials_attempted >= MAX_DIALS_PER_CYCLE {
                                 break;
@@ -263,7 +295,16 @@ pub async fn run_rendezvous_cycle(
                                 }
                                 if let Some(msg_str) = val.get("message").and_then(|v| v.as_str()) {
                                     if let Ok(peer) = serde_json::from_str::<RendezvousAnnouncement>(msg_str) {
-                                        if peer.node_id != our_node_id && peer.timestamp + 300 >= now {
+                                        if peer.node_id != our_node_id
+                                            && is_valid_announcement_timestamp(peer.timestamp, now)
+                                        {
+                                            // AUDIT-19: Deduplicate peer.node_id per cycle so one peer
+                                            // cannot eclipse all MAX_DIALS_PER_CYCLE slots.
+                                            let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
+                                            if !seen_peers.insert(canonical_peer) {
+                                                continue;
+                                            }
+
                                             // VULN-04: Cryptographic verification of announcement signature
                                             if !peer.verify() {
                                                 tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid signature");
@@ -309,12 +350,25 @@ pub(crate) async fn connect_and_sync_discovered_peer(
     ticket_str: &str,
     node_id_str: &str,
 ) {
+    let expected_id = match node_id_str.parse::<EndpointId>() {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+
     let raw_addr = if let Ok(ticket) = ticket_str.parse::<iroh_tickets::endpoint::EndpointTicket>() {
-        EndpointAddr::from(ticket)
-    } else if let Ok(id) = node_id_str.parse::<EndpointId>() {
-        EndpointAddr::from(id)
+        let addr = EndpointAddr::from(ticket);
+        // AUDIT-19: Verify that the parsed EndpointTicket's EndpointId matches the signed peer.node_id
+        if addr.id != expected_id {
+            tracing::warn!(
+                announced = %expected_id,
+                ticket_id = %addr.id,
+                "Rejected discovered peer ticket whose EndpointId does not match signed node_id"
+            );
+            return;
+        }
+        addr
     } else {
-        return;
+        EndpointAddr::from(expected_id)
     };
 
     let addr = crate::p2p::network_profile::sanitize_endpoint_addr(
@@ -357,6 +411,18 @@ mod tests {
         assert_ne!(topic_a, topic_b);
         assert_eq!(topic_a, topic_a_repeat);
         assert_ne!(topic_a, derive_rendezvous_topic(""));
+    }
+
+    #[test]
+    fn audit_19_announcement_timestamp_bounds_and_overflow() {
+        let now = 1_700_000_000u64;
+        assert!(is_valid_announcement_timestamp(now, now));
+        assert!(is_valid_announcement_timestamp(now - 300, now));
+        assert!(!is_valid_announcement_timestamp(now - 301, now));
+        assert!(is_valid_announcement_timestamp(now + 60, now));
+        assert!(!is_valid_announcement_timestamp(now + 61, now));
+        // Overflow check
+        assert!(!is_valid_announcement_timestamp(u64::MAX, now));
     }
 
     #[test]

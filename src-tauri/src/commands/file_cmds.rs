@@ -436,7 +436,9 @@ pub async fn read_file_bytes(
 
                     if let Ok(data_dir) = app.path().app_data_dir() {
                         if let Ok(key) = crate::p2p::identity::load_or_create_secret_key(&data_dir) {
-                            let payload = crate::p2p::sync::create_receipt_payload(
+                            let net_domain = crate::p2p::sync::get_network_domain(&state.db);
+                            let payload = crate::p2p::sync::create_receipt_payload_for_network(
+                                &net_domain,
                                 &hash,
                                 seeder_id,
                                 &my_node_id,
@@ -580,10 +582,12 @@ pub async fn save_note(
     let now = crate::storage::blob_tracker::now_unix();
     match engine.as_ref() {
         Some(engine) => {
-            let tombstone = DeletionTombstone::create_signed(
+            let net_domain = crate::p2p::sync::get_network_domain(&state.db);
+            let tombstone = DeletionTombstone::create_signed_for_network(
                 hash.clone(),
                 owner_node_id.clone(),
                 now,
+                &net_domain,
                 &engine.secret_key,
             );
             crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone)
@@ -812,10 +816,12 @@ pub async fn delete_file(
 
     // 1. Create a cryptographically signed DeletionTombstone proving the owner authorized deletion
     let now = crate::storage::blob_tracker::now_unix();
-    let tombstone = crate::storage::blob_tracker::DeletionTombstone::create_signed(
+    let net_domain = crate::p2p::sync::get_network_domain(&state.db);
+    let tombstone = crate::storage::blob_tracker::DeletionTombstone::create_signed_for_network(
         hash.clone(),
         my_node_id.clone(),
         now,
+        &net_domain,
         &secret_key,
     );
 
@@ -1654,7 +1660,19 @@ const MAX_ZIP_ENTRY_SIZE: u64 = 500 * 1024 * 1024; // 500 MB limit per entry
 const MAX_TOTAL_UNCOMPRESSED: u64 = 5 * 1024 * 1024 * 1024; // 5 GB total limit
 const MAX_ZIP_RATIO: u64 = 100;
 
-/// Validate ZIP archive entry counts, sizes, and compression ratio against zip-bomb attacks.
+/// Validate actual decompressed byte size against compressed size to defeat spoofed headers
+/// and sub-10MB ratio bombs (AUDIT-15).
+fn validate_actual_zip_ratio(actual_bytes: u64, compressed_size: u64) -> Result<(), String> {
+    if actual_bytes > 1024 * 1024
+        && (compressed_size == 0 || actual_bytes / compressed_size > MAX_ZIP_RATIO)
+    {
+        return Err(
+            "ZIP entry actual decompression ratio exceeds safe limit (zip bomb protection)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
 fn validate_zip_entry_bounds(
     total_entries: usize,
     entry_size: u64,
@@ -1765,6 +1783,7 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
     );
 
     let mut actual_total_extracted: u64 = 0;
+    let mut actual_total_compressed: u64 = 0;
 
     for i in 0..total_entries {
         let mut file = match archive.by_index(i) {
@@ -1824,28 +1843,47 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
             let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, parent);
         }
 
-        // Bounded read using std::io::Read::take(+1) to detect spoofed central-directory headers
+        // Bounded read using std::io::Read::take(+1) capped by both entry limit and remaining global budget (AUDIT-15)
         use std::io::Read;
+        let remaining_budget = MAX_TOTAL_UNCOMPRESSED.saturating_sub(actual_total_extracted);
+        let read_cap = MAX_ZIP_ENTRY_SIZE.min(remaining_budget);
+        let entry_compressed_size = file.compressed_size();
         let mut file_bytes = Vec::with_capacity((file.size().min(16 * 1024 * 1024)) as usize);
-        if let Err(e) = (&mut file).take(MAX_ZIP_ENTRY_SIZE + 1).read_to_end(&mut file_bytes) {
+        if let Err(e) = (&mut file).take(read_cap.saturating_add(1)).read_to_end(&mut file_bytes) {
             summary.errors.push(format!("Failed reading bytes for entry '{sanitized_path}': {e}"));
             continue;
         }
-        if file_bytes.len() as u64 > MAX_ZIP_ENTRY_SIZE {
+        let actual_entry_len = file_bytes.len() as u64;
+        if actual_entry_len > MAX_ZIP_ENTRY_SIZE {
             summary.errors.push(format!("Entry '{sanitized_path}' exceeded {MAX_ZIP_ENTRY_SIZE} byte limit during decompression (zip bomb protection)"));
             break;
         }
-        actual_total_extracted = actual_total_extracted.saturating_add(file_bytes.len() as u64);
+        if let Err(msg) = validate_actual_zip_ratio(actual_entry_len, entry_compressed_size) {
+            summary.errors.push(format!("Entry '{sanitized_path}': {msg}"));
+            break;
+        }
+        actual_total_extracted = actual_total_extracted.saturating_add(actual_entry_len);
+        actual_total_compressed = actual_total_compressed.saturating_add(entry_compressed_size);
         if actual_total_extracted > MAX_TOTAL_UNCOMPRESSED {
             summary.errors.push("ZIP archive exceeded total decompression ceiling during extraction".to_string());
             break;
         }
+        if actual_total_extracted > 10 * 1024 * 1024
+            && (actual_total_compressed == 0
+                || actual_total_extracted / actual_total_compressed > MAX_ZIP_RATIO)
+        {
+            summary.errors.push("ZIP archive cumulative compression ratio exceeds safe limit (zip bomb protection)".to_string());
+            break;
+        }
 
-        // Privacy guard: strip EXIF/GPS/text metadata from extracted images
-        let file_bytes = crate::storage::metadata_stripper::strip_metadata_if_image(
-            std::path::Path::new(&sanitized_path),
-            &file_bytes,
-        );
+        // Privacy guard (AUDIT-17): strictly strip EXIF/GPS/text metadata from extracted JPEG/PNG images by magic bytes
+        let file_bytes = match crate::storage::metadata_stripper::strip_metadata_strict(&file_bytes) {
+            Ok(stripped) => stripped,
+            Err(e) => {
+                summary.errors.push(format!("Skipped '{sanitized_path}': {e}"));
+                continue;
+            }
+        };
 
         let size_bytes = file_bytes.len() as u64;
 
@@ -2055,27 +2093,32 @@ pub async fn upload_file_path(
 
     let (store, owner_node_id, engine) = resolve_upload_context(&state).await?;
 
-    let is_strippable_image = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
-        .unwrap_or(false)
-        && size_bytes <= 50 * 1024 * 1024;
-
-    let add_result = if is_strippable_image {
-        match tokio::fs::read(path).await {
-            Ok(raw_bytes) => {
-                let stripped = crate::storage::metadata_stripper::strip_metadata_if_image(
-                    std::path::Path::new(&clean_name),
-                    &raw_bytes,
-                );
-                store.blobs().add_bytes(bytes::Bytes::from(stripped)).await
-            }
-            Err(_) => store.blobs().add_path(path).await,
-        }
-    } else {
-        store.blobs().add_path(path).await
+    // AUDIT-17: Inspect magic bytes (not file extension) so renamed JPEGs/PNGs are always stripped,
+    // fail closed on malformed images instead of falling back to raw bytes, and record stripped.len().
+    let mut header_buf = [0u8; 8];
+    let header_len = {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("failed opening file: {e}"))?;
+        f.read(&mut header_buf).unwrap_or(0)
     };
+    let is_strippable_image =
+        crate::storage::metadata_stripper::is_strippable_image_magic(&header_buf[..header_len]);
+
+    let (add_result, final_size_bytes) = if is_strippable_image {
+        const MAX_STRIPPABLE_IMAGE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
+        if size_bytes > MAX_STRIPPABLE_IMAGE_BYTES {
+            return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
+        }
+        let raw_bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("failed reading image for EXIF stripping: {e}"))?;
+        let stripped = crate::storage::metadata_stripper::strip_metadata_strict(&raw_bytes)?;
+        let stripped_len = stripped.len() as u64;
+        (store.blobs().add_bytes(bytes::Bytes::from(stripped)).await, stripped_len)
+    } else {
+        (store.blobs().add_path(path).await, size_bytes)
+    };
+    let size_bytes = final_size_bytes;
 
     let outcome = match add_result {
         Ok(tag_info) => {
@@ -2196,10 +2239,12 @@ pub async fn batch_delete_files(
 
         if is_owner {
             let now = crate::storage::blob_tracker::now_unix();
-            let tombstone = crate::storage::blob_tracker::DeletionTombstone::create_signed(
+            let net_domain = crate::p2p::sync::get_network_domain(&state.db);
+            let tombstone = crate::storage::blob_tracker::DeletionTombstone::create_signed_for_network(
                 hash.clone(),
                 my_id.clone(),
                 now,
+                &net_domain,
                 &secret_key,
             );
             if crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone).is_ok() {

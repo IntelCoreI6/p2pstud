@@ -6,6 +6,7 @@ import { readFileBytes } from '../../utils/readFileBytes';
 
 interface MarkdownEditorProps {
   hash?: string;
+  fileName?: string;
   initialContent?: string;
   onSave?: (newContent: string) => void | Promise<void>;
   onClose?: () => void;
@@ -13,6 +14,7 @@ interface MarkdownEditorProps {
 
 export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   hash,
+  fileName,
   initialContent = '# Untitled Note\n\nStart typing cooperative class notes here...',
   onSave,
   onClose,
@@ -65,6 +67,8 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     }, 1000);
   };
 
+  const isPlainText = Boolean(fileName?.toLowerCase().endsWith('.txt'));
+
   const getHtml = () => {
     try {
       const raw = marked.parse(content, { async: false }) as string;
@@ -73,12 +77,24 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           'b', 'i', 'em', 'strong', 'a', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
           'ul', 'ol', 'li', 'code', 'pre', 'blockquote', 'hr', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'span', 'del'
         ],
-        ALLOWED_ATTR: ['href', 'title', 'class'],
+        // AUDIT-14: Strip `class` attribute so peer-shared HTML cannot inject Tailwind
+        // viewport-overlay / phishing utility classes (e.g. `fixed inset-0 z-50`).
+        ALLOWED_ATTR: ['href', 'title'],
         ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
         FORBID_TAGS: ['img', 'iframe', 'object', 'embed', 'form', 'script', 'style', 'input'],
       });
     } catch {
       return '<p>Error rendering markdown</p>';
+    }
+  };
+
+  // AUDIT-14: Intercept link clicks in preview so peer-shared markdown cannot navigate
+  // the main WebView window to external URLs (preventing IP leaks and phishing).
+  const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a')) {
+      e.preventDefault();
+      e.stopPropagation();
     }
   };
 
@@ -128,11 +144,20 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         </div>
 
         {/* Live Preview Area */}
-        <div className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none">
-          <div
-            dangerouslySetInnerHTML={{ __html: getHtml() }}
-            className="text-gray-900 leading-normal"
-          />
+        <div
+          className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none"
+          onClick={handlePreviewClick}
+        >
+          {isPlainText ? (
+            <pre className="whitespace-pre-wrap break-words font-mono text-sm text-gray-900 leading-relaxed bg-transparent p-0 m-0">
+              {content}
+            </pre>
+          ) : (
+            <div
+              dangerouslySetInnerHTML={{ __html: getHtml() }}
+              className="text-gray-900 leading-normal"
+            />
+          )}
         </div>
       </div>
     </div>

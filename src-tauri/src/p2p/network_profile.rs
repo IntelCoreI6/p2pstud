@@ -1,6 +1,7 @@
 // src-tauri/src/p2p/network_profile.rs
 // Campus Wi-Fi Detection & Eduroam Stealth Mode state machine and SSID rules.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,21 @@ pub const LEDBAT_RTT_THRESHOLD_MS: u64 = 150;
 
 static CACHED_SSID: RwLock<Option<(Option<String>, Instant)>> = RwLock::new(None);
 const CACHE_TTL_SECS: u64 = 60;
+
+/// Atomic fast-path stealth flag (defaults to `true` = Campus fail-closed).
+/// Updated whenever a network profile is resolved or an OS network transition begins.
+static CURRENT_PROFILE_IS_CAMPUS: AtomicBool = AtomicBool::new(true);
+
+/// Returns true if the last resolved profile (or an in-progress OS network transition)
+/// requires Campus Stealth mode.
+pub fn is_campus_stealth_active() -> bool {
+    CURRENT_PROFILE_IS_CAMPUS.load(Ordering::Acquire)
+}
+
+/// Update the atomic stealth flag to match `profile`.
+pub fn set_campus_stealth_flag(is_campus: bool) {
+    CURRENT_PROFILE_IS_CAMPUS.store(is_campus, Ordering::Release);
+}
 
 /// Return cached SSID if valid, otherwise detect fresh SSID and update cache.
 pub fn get_cached_or_detect_ssid() -> Option<String> {
@@ -250,8 +266,10 @@ pub fn resolve_network_profile(
     if let Ok(Some(ov)) = db.get_setting("network_profile_override") {
         let ov_trimmed = ov.trim().to_lowercase();
         if ov_trimmed == "campus" {
+            set_campus_stealth_flag(true);
             return (NetworkProfile::Campus, Some("campus".to_string()));
         } else if ov_trimmed == "trusted" {
+            set_campus_stealth_flag(false);
             return (NetworkProfile::Trusted, Some("trusted".to_string()));
         }
     }
@@ -271,18 +289,23 @@ pub fn resolve_network_profile(
             || lower.contains("mobile")
             || lower.contains("tether")
         {
+            set_campus_stealth_flag(true);
             return (NetworkProfile::Campus, None);
         }
 
         if let Ok(Some(profile)) = get_rule_for_ssid(db, ssid) {
+            set_campus_stealth_flag(profile == NetworkProfile::Campus);
             return (profile, None);
         }
 
-        // Standard consumer/home Wi-Fi networks default to Trusted so LAN peer discovery works out of the box
-        return (NetworkProfile::Trusted, None);
+        // AUDIT-12: Fail closed to Campus stealth mode for unrecognized SSIDs until the
+        // user explicitly classifies the network as Trusted via save_ssid_rule.
+        set_campus_stealth_flag(true);
+        return (NetworkProfile::Campus, None);
     }
 
     // Default to Campus (conservative stealth mode) if SSID cannot be determined
+    set_campus_stealth_flag(true);
     (NetworkProfile::Campus, None)
 }
 
@@ -623,10 +646,15 @@ pub fn spawn_network_profile_monitor(
             // Block waiting for native OS network change event
             wait_for_os_network_change();
 
+            // AUDIT-12: Immediately fail closed and invalidate the SSID cache *before* the
+            // debounce sleep so LAN discovery cannot broadcast on a newly joined campus Wi-Fi.
+            set_campus_stealth_flag(true);
+            invalidate_ssid_cache();
+
             // Debounce for 1 second in case the OS fires multiple interface/IP assignment events
             std::thread::sleep(Duration::from_millis(1000));
 
-            // Invalidate cache and detect fresh SSID
+            // Re-invalidate cache and detect fresh SSID after interface settles
             invalidate_ssid_cache();
             let current_ssid = detect_os_ssid();
 
@@ -636,12 +664,13 @@ pub fn spawn_network_profile_monitor(
 
                 let (profile, override_active) = resolve_network_profile(&db, current_ssid.as_deref());
 
-                // Immediately update Iroh endpoint address filter to reflect new network environment
+                // Immediately update Iroh endpoint address filter to reflect new network environment.
+                // AUDIT-12: Use blocking_read() on this dedicated OS thread so profile application
+                // is never silently skipped under write-lock contention.
                 if let Some(ref lock) = engine_lock {
-                    if let Ok(guard) = lock.try_read() {
-                        if let Some(ref eng) = *guard {
-                            apply_network_profile_to_endpoint(&eng.endpoint, profile);
-                        }
+                    let guard = lock.blocking_read();
+                    if let Some(ref eng) = *guard {
+                        apply_network_profile_to_endpoint(&eng.endpoint, profile);
                     }
                 }
 
@@ -764,8 +793,14 @@ mod tests {
         let (prof3, _) = resolve_network_profile(&db, Some("Tether_Hotspot"));
         assert_eq!(prof3, NetworkProfile::Campus);
 
+        // AUDIT-12: Unknown/unclassified SSIDs must fail closed to Campus until explicitly trusted
         let (prof4, _) = resolve_network_profile(&db, Some("Home_Living_Room_5G"));
-        assert_eq!(prof4, NetworkProfile::Trusted);
+        assert_eq!(prof4, NetworkProfile::Campus);
+
+        // Once explicitly classified as trusted, resolve_network_profile returns Trusted
+        save_ssid_rule(&db, "Home_Living_Room_5G", "trusted").unwrap();
+        let (prof5, _) = resolve_network_profile(&db, Some("Home_Living_Room_5G"));
+        assert_eq!(prof5, NetworkProfile::Trusted);
     }
 
     #[test]

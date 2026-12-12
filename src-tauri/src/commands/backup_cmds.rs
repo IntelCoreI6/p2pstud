@@ -205,6 +205,9 @@ pub async fn restore_app_backup(
         };
 
         if entry_name == "p2pstud.db" {
+            if found_db {
+                return Err("Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string());
+            }
             found_db = true;
             let mut buf = Vec::new();
             (&mut entry)
@@ -216,6 +219,9 @@ pub async fn restore_app_backup(
             }
             db_bytes = Some(buf);
         } else if entry_name == "iroh_secret.key" {
+            if key_bytes.is_some() {
+                return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
+            }
             let mut buf = Vec::new();
             (&mut entry)
                 .take(MAX_BACKUP_KEY_BYTES + 1)
@@ -425,10 +431,11 @@ pub async fn export_folder_zip(
         } else {
             name
         };
-        let safe_zip_entry = zip_rel_name.replace("..", "").trim_start_matches('/').to_string();
-        if safe_zip_entry.is_empty() {
-            continue;
-        }
+        // AUDIT-15: Sanitize ZIP entry paths via sanitize_virtual_path instead of non-iterative replace("..")
+        let safe_zip_entry = match crate::storage::path_utils::sanitize_virtual_path(&zip_rel_name) {
+            Ok(p) if !p.is_empty() => p,
+            _ => continue,
+        };
 
         if let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() {
             if let Ok(data_bytes) = engine.store.blobs().get_bytes(hash).await {
@@ -451,7 +458,9 @@ pub async fn export_folder_zip(
     }
 
     zip.finish().map_err(|e| format!("Failed to finalize export ZIP: {e}"))?;
-    let _ = crate::commands::file_cmds::attach_windows_zone_identifier(&dest);
+    if let Err(e) = crate::commands::file_cmds::attach_windows_zone_identifier(&dest) {
+        tracing::warn!(dest = %dest.display(), error = %e, "Failed to attach Mark-of-the-Web to exported folder ZIP");
+    }
     Ok(())
 }
 

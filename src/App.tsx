@@ -1987,6 +1987,7 @@ export default function App() {
           {currentView === 'markdown' && (
             <MarkdownEditor
               hash={markdownHash ?? undefined}
+              fileName={markdownName || undefined}
               initialContent={markdownHash ? '' : '# Notes & Markdown Preview\n\nEdit notes here or preview documents.'}
               onSave={async (newContent) => {
                 if (!markdownHash) return;

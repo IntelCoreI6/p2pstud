@@ -21,12 +21,22 @@ const HOSTING_CHECK_INTERVAL_SECS: u64 = 20;
 /// Target fill fraction (80% of cache quota).
 const TARGET_FILL_RATIO: f64 = 0.80;
 
+/// Return the exact verified byte size of a completely cached blob in the local store,
+/// or `None` if the blob is not completely cached (AUDIT-13: avoids trusting peer-reported sizes
+/// and avoids loading entire blobs into RAM).
+pub async fn get_cached_blob_size(
+    store: &iroh_blobs::store::fs::FsStore,
+    hash: &iroh_blobs::Hash,
+) -> Option<u64> {
+    match store.blobs().status(*hash).await {
+        Ok(iroh_blobs::api::blobs::BlobStatus::Complete { size }) => Some(size),
+        _ => None,
+    }
+}
+
 /// Check if a blob is already completely present in the local blob store.
 pub async fn is_blob_cached(store: &iroh_blobs::store::fs::FsStore, hash: &iroh_blobs::Hash) -> bool {
-    matches!(
-        store.blobs().status(*hash).await,
-        Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. })
-    )
+    get_cached_blob_size(store, hash).await.is_some()
 }
 
 /// Calculate current local storage quota and target fill size in bytes.
@@ -105,8 +115,9 @@ pub async fn run_hosting_fill_pass(
 
     for record in &all_records {
         if let Ok(parsed_hash) = record.hash.parse::<iroh_blobs::Hash>() {
-            if is_blob_cached(&engine.store, &parsed_hash).await {
-                current_cached_bytes = current_cached_bytes.saturating_add(record.size_bytes);
+            if let Some(actual_size) = get_cached_blob_size(&engine.store, &parsed_hash).await {
+                // AUDIT-13: Account quota using actual stored bytes rather than untrusted catalog size_bytes
+                current_cached_bytes = current_cached_bytes.saturating_add(actual_size);
             } else {
                 missing_blobs.push(record.clone());
             }
@@ -145,8 +156,6 @@ pub async fn run_hosting_fill_pass(
             Err(_) => continue,
         };
 
-        let mut success = false;
-
         let mut candidate_seeders = Vec::new();
         if let Some(owner) = &missing.owner_node_id {
             if owner != &my_node_id {
@@ -175,24 +184,45 @@ pub async fn run_hosting_fill_pass(
             }
         }
 
+        let mut actual_downloaded_size: Option<u64> = None;
+
         for seeder in candidate_seeders {
             if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
                 let downloader = engine.store.downloader(&engine.endpoint);
-                if downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
-                    && is_blob_cached(&engine.store, &parsed_hash).await
-                {
-                    success = true;
-                    break;
+                if downloader.download(parsed_hash, vec![seeder_id]).await.is_ok() {
+                    if let Some(actual_size) = get_cached_blob_size(&engine.store, &parsed_hash).await {
+                        actual_downloaded_size = Some(actual_size);
+                        break;
+                    }
                 }
             }
         }
 
-        if success {
-            current_cached_bytes = current_cached_bytes.saturating_add(missing.size_bytes);
+        if let Some(actual_size) = actual_downloaded_size {
+            // AUDIT-13: If actual downloaded size exceeds remaining target quota (e.g. peer
+            // advertised size_bytes = 0), evict the blob immediately so quota cannot be bypassed.
+            if target_bytes < u64::MAX && current_cached_bytes.saturating_add(actual_size) > target_bytes {
+                tracing::warn!(
+                    hash = %missing.hash,
+                    reported_size = missing.size_bytes,
+                    actual_size,
+                    target_bytes,
+                    "Auto-hosted blob actual size exceeds target quota — evicting"
+                );
+                let _ = engine.store.tags().delete(missing.hash.as_bytes()).await;
+                if let Some(name) = &missing.name {
+                    let _ = engine.store.tags().delete(name.as_bytes()).await;
+                }
+                let blob_dir = db.resolve_blob_dir();
+                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &missing.hash);
+                continue;
+            }
+
+            current_cached_bytes = current_cached_bytes.saturating_add(actual_size);
             downloaded_count += 1;
             let _ = touch_blob(db, &missing.hash);
             if let Some(bw) = bandwidth {
-                bw.record_download(missing.size_bytes);
+                bw.record_download(actual_size);
             }
 
             // Broadcast to the swarm that this node is now actively seeding this blob!
@@ -209,7 +239,7 @@ pub async fn run_hosting_fill_pass(
             tracing::info!(
                 hash = %missing.hash,
                 name = ?missing.name,
-                size = missing.size_bytes,
+                size = actual_size,
                 seeds = seeds,
                 "Pre-fetched rare workspace file (least seeds first) to actively host in P2P swarm"
             );

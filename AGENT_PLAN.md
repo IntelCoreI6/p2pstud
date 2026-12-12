@@ -12,10 +12,10 @@
 
 ## Live Status
 
-- **Current Version:** `v0.1.59`
-- **Last Completed Milestone:** Step 89 — Public Safety Iteration 8 (Remediated all 11 Critical & High findings `AUDIT-01`–`AUDIT-11`: strict 64-hex hash/pinned/owner tombstone guards, trailing-dot/Bidi path & filename normalization, `get_setting`/`set_setting` allowlist & repo-pinned updater without macOS `sh -c`, canonical vote/quarantine/rating identity, non-owner remote upsert protection, SQL `LIKE` escaping & authenticated sync metadata, bounded rate-limiter/semaphore/timeouts, strict open-file allowlist & positive magic-byte checks, dialog-approved IPC path scoping, `anchor.rs` `PortmapperConfig::Disabled`, Campus relay-only hardening).
-- **Build & Test Baseline:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (82 passed), `npm run test -- --run` (48 passed), and `npm run build` all passing.
-- **Next Action:** Optionally remediate remaining Medium & Low findings (`AUDIT-12`–`AUDIT-21`) in `docs/SECURITY_AUDIT_REPORT_v0.1.58.md` as Public Safety Iteration 9.
+- **Current Version:** `v0.1.60`
+- **Last Completed Milestone:** Step 90 — Public Safety Iteration 9 (Remediated all remaining 10 Medium & Low audit findings `AUDIT-12`–`AUDIT-21`: fail-closed Campus stealth for unknown SSIDs & atomic transition flag + `blocking_read()`, actual FsStore byte accounting & streaming scarcity replication, `MarkdownEditor` class-stripping + link interception + `.txt` `<pre>` rendering + Tauri `on_navigation` guard, actual-byte/cumulative ZIP bomb ratio & `sanitize_virtual_path` in `export_folder_zip`, MotW warning logging, magic-byte EXIF stripping with multi-scan/post-EOI JPEG scanning & strict fail-closed error handling, network-scoped tombstones/receipts + `UNIQUE(signature)` migration 0020 + self-dealing/bounds checks, capped rendezvous HTTP reads/deduplication/ticket-ID verification & non-blocking LAN dials, removal of unused `tauri-plugin-shell`/`tauri-plugin-fs` + `"main"`-only capability scope, and `AnchorVoucher` trusted-anchor/network/TTL hardening).
+- **Build & Test Baseline:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (86 passed), `npm run test -- --run` (51 passed), and `npm run build` all passing.
+- **Next Action:** Ready for commit & release tag `v0.1.60`.
 
 ---
 
@@ -23,13 +23,12 @@
 
 | Priority | Task | Status | Notes |
 |---|---|---|---|
-| P1 | Public Safety Iteration 9 — Medium & Low audit findings (`AUDIT-12`–`AUDIT-21`) | 📋 Planned | Tracked in `docs/SECURITY_AUDIT_REPORT_v0.1.58.md` (Critical & High `AUDIT-01`–`AUDIT-11` completed in `v0.1.59`). |
 | — | Phase 3 Institutional Auth (`docs/KULEUVEN_AUTH_SPEC.md`) | ⏳ Deferred | Do not implement until zero-domain / light-VPS constraints are lifted. |
 | — | Anchor userspace rate limiter activation (`SessionLimiter`) | ⏳ Staged | Use Linux `tc` / `wondershaper` on VPS until `iroh-blobs` exposes per-stream hooks. |
 
 ---
 
-## Completed Milestones Summary (Steps 1–89, up to v0.1.59)
+## Completed Milestones Summary (Steps 1–90, up to v0.1.60)
 
 | Era | Steps | Version(s) | Key Deliverables |
 |---|---|---|---|
@@ -37,7 +36,7 @@
 | **Swarm & Collaboration** | 21–32 | `v0.1.6`–`v0.1.10` | Linux/Windows parity, multi-layer discovery, QUIC catalog sync (`/p2pstud/sync/1`), 80% auto-fill hosting, live bandwidth telemetry, hierarchical virtual folders, sole-seed eviction protection, 86% consensus delete/keep voting + 24h grace period, single-instance lock, swarm passphrase ALPN isolation, dev ZIP import. |
 | **Phase 2: Campus Hardening & UX** | 33–55 | `v0.1.11`–`v0.1.26` | Eduroam/KU Leuven Campus Stealth Mode (`PortmapperConfig::Disabled`, port 53 diagnostics, TLS 443 relay), Onboarding Wizard & Connection Doctor, scarcity replication & SSD wear defense, strict immutability, emergency quarantine, offline-first preloaded `FsStore`, multi-network DB isolation, HTTPS rendezvous discovery, NSIS in-place auto-updater with GitHub redirect fallback, VULN-01–VULN-14 security audit remediations. |
 | **Discovery, Anchor & Reliability** | 56–78 | `v0.1.27`–`v0.1.48` | Zero-domain `--no-relay` anchor defaults, Iroh 1.4 EU relay migration (`euc1-1.relay.n0.iroh.link`), multiplexed `CatalogSyncHandler`, LAN UDP broadcast (suppressed on Campus), physical disk blob sync & orphan pruning, Ed25519-signed deletion tombstones, SQLite WAL truncation, 3-way battery mode (`pause`/`eco`/`normal`), native Downloads/Save As/Open-with-system, chunked `readFileBytes`, Settings restructure. |
-| **Public Safety Hardening (Iterations 1–8)** | 79–89 | `v0.1.49`–`v0.1.59` | Least-privilege Tauri capabilities (no raw `shell`/`fs`), Windows MotW (`Zone.Identifier`), RTLO/Bidi/trailing-dot path rejection, strict open-file allowlist & positive magic-byte checks, zero-trust `auto_host_public_files` guard, local `blocked_blobs` blocklist + UI, bounded P2P sync rate limiting & concurrency semaphore, Privacy Shield relay mode, Sybil-resistant pinned & canonical vote immunity, `SecurityDetailsModal`, BLAKE3 poison guard, mobile hotspot throttling, lossless JPEG/PNG EXIF stripping (`metadata_stripper.rs`), ZIP bomb guards, strict CSP, repo-pinned updater & dialog-approved IPC path scoping (`AUDIT-01`–`AUDIT-11`). |
+| **Public Safety Hardening (Iterations 1–9)** | 79–90 | `v0.1.49`–`v0.1.60` | Least-privilege Tauri capabilities (removed unused `shell`/`fs` plugins, `"main"`-only scope), Windows MotW (`Zone.Identifier`), RTLO/Bidi/trailing-dot path rejection, strict open-file allowlist & positive magic-byte checks, zero-trust `auto_host_public_files` guard, local `blocked_blobs` blocklist + UI, bounded P2P sync rate limiting & concurrency semaphore, fail-closed Campus stealth & Privacy Shield relay mode, Sybil-resistant pinned & canonical vote immunity, `SecurityDetailsModal`, BLAKE3 poison guard, mobile hotspot throttling, magic-byte lossless JPEG/PNG EXIF stripping (multi-scan & post-EOI), actual-byte ZIP bomb guards, strict CSP + `on_navigation` guard + hardened `MarkdownEditor`, repo-pinned updater & dialog-approved IPC path scoping, network-scoped tombstones/receipts/vouchers (`AUDIT-01`–`AUDIT-21`). |
 
 ---
 

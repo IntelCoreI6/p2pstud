@@ -3,21 +3,39 @@
 
 use std::path::Path;
 
+/// Detect if `data` starts with JPEG (`FF D8`) or PNG (`89 50 4E 47 0D 0A 1A 0A`) magic bytes.
+pub fn is_strippable_image_magic(data: &[u8]) -> bool {
+    let is_jpeg = data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8;
+    let is_png = data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n";
+    is_jpeg || is_png
+}
+
+/// Strictly strip privacy-sensitive metadata from JPEG and PNG payloads, dispatched by magic bytes
+/// rather than file extension (AUDIT-17).
+/// Returns `Err` if the payload has JPEG/PNG magic bytes but is malformed or truncated, preventing
+/// silent fail-open metadata leaks. Non-JPEG/PNG payloads are returned unchanged.
+pub fn strip_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        strip_jpeg_metadata(data)
+            .ok_or_else(|| "Malformed or truncated JPEG image could not be safely stripped of EXIF metadata".to_string())
+    } else if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        strip_png_metadata(data)
+            .ok_or_else(|| "Malformed or truncated PNG image could not be safely stripped of metadata".to_string())
+    } else {
+        Ok(data.to_vec())
+    }
+}
+
 /// Strip privacy-sensitive metadata (GPS, camera serial, author, software, timestamps)
 /// from JPEG and PNG payloads while preserving pixel data losslessly.
-/// Returns the stripped bytes if the file is a supported JPEG/PNG with metadata removed,
-/// or the original bytes unchanged if no metadata was present, unsupported, or malformed.
-pub fn strip_metadata_if_image(file_name_or_path: &Path, data: &[u8]) -> Vec<u8> {
-    let ext = file_name_or_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    match ext.as_str() {
-        "jpg" | "jpeg" => strip_jpeg_metadata(data).unwrap_or_else(|| data.to_vec()),
-        "png" => strip_png_metadata(data).unwrap_or_else(|| data.to_vec()),
-        _ => data.to_vec(),
+/// Dispatches by magic bytes first (AUDIT-17) so renamed images are still stripped.
+pub fn strip_metadata_if_image(_file_name_or_path: &Path, data: &[u8]) -> Vec<u8> {
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        strip_jpeg_metadata(data).unwrap_or_else(|| data.to_vec())
+    } else if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        strip_png_metadata(data).unwrap_or_else(|| data.to_vec())
+    } else {
+        data.to_vec()
     }
 }
 
@@ -60,10 +78,52 @@ pub fn strip_jpeg_metadata(data: &[u8]) -> Option<Vec<u8>> {
             return Some(out);
         }
 
-        // SOS (Start of Scan): copy SOS header + all remaining entropy-coded scan bytes verbatim
+        // SOS (Start of Scan): copy SOS header + scan entropy-coded data until the next
+        // real marker (handles multi-scan / progressive JPEGs and strips inter-scan COM/APPn
+        // as well as any trailing XMP/Motion Photo data after EOI — AUDIT-17).
         if marker == 0xDA {
-            out.extend_from_slice(&data[i..]);
-            return Some(out);
+            if i + 4 > data.len() {
+                return None;
+            }
+            let seg_len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+            if seg_len < 2 || i + 2 + seg_len > data.len() {
+                return None;
+            }
+            out.extend_from_slice(&data[i..i + 2 + seg_len]);
+            i += 2 + seg_len;
+
+            // Scan entropy-coded segment until a non-stuffed, non-RST marker (0xFF followed by
+            // anything other than 0x00, 0xFF, or 0xD0..=0xD7).
+            let ecs_start = i;
+            let mut found_next_marker = false;
+            while i < data.len() {
+                if data[i] == 0xFF {
+                    // Find first non-0xFF byte after 0xFF fill sequence
+                    let mut next = i + 1;
+                    while next < data.len() && data[next] == 0xFF {
+                        next += 1;
+                    }
+                    if next >= data.len() {
+                        return None;
+                    }
+                    let code = data[next];
+                    if code == 0x00 || (0xD0..=0xD7).contains(&code) {
+                        // Byte-stuffed 0xFF or RST0..RST7 restart marker: stay in entropy data
+                        i = next + 1;
+                        continue;
+                    }
+                    // Found real marker at `next - 1` (0xFF, code)
+                    out.extend_from_slice(&data[ecs_start..i]);
+                    i = next - 1;
+                    found_next_marker = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found_next_marker {
+                return None; // Truncated scan without EOI
+            }
+            continue;
         }
 
         // Segment with 2-byte big-endian length (length includes the 2 length bytes)
@@ -84,7 +144,8 @@ pub fn strip_jpeg_metadata(data: &[u8]) -> Option<Vec<u8>> {
         i += 2 + seg_len;
     }
 
-    Some(out)
+    // Valid JPEG must terminate with EOI (0xFF 0xD9)
+    None
 }
 
 /// Strip ancillary privacy-sensitive chunks (`eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`) from a PNG.
@@ -196,8 +257,36 @@ mod tests {
     fn test_malformed_or_non_image_returns_original() {
         let malformed = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0xFF]; // truncated length
         assert_eq!(strip_metadata_if_image(Path::new("broken.jpg"), &malformed), malformed);
+        // AUDIT-17: strip_metadata_strict must fail closed on malformed JPEG/PNG
+        assert!(strip_metadata_strict(&malformed).is_err());
 
         let pdf = b"%PDF-1.7\n";
         assert_eq!(strip_metadata_if_image(Path::new("notes.pdf"), pdf), pdf);
+        assert_eq!(strip_metadata_strict(pdf).unwrap(), pdf);
+    }
+
+    #[test]
+    fn audit_17_magic_byte_dispatch_multiscan_and_post_eoi_truncation() {
+        // Multi-scan progressive JPEG with inter-scan COM + APP1 and trailing Motion Photo XMP after EOI
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F']); // APP0 kept
+        // First scan (SOS + byte-stuffed 0xFF 0x00 + RST0 0xFF 0xD0)
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xAA, 0xFF, 0x00, 0xFF, 0xD0, 0xBB]);
+        // Inter-scan COM & APP1 (must be stripped!)
+        jpeg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x08, b'S', b'E', b'C', b'R', b'E', b'T']);
+        jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'G', b'P', b'S', b'1', b'2', b'3']);
+        // Second scan + EOI
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xCC, 0xDD, 0xFF, 0xD9]);
+        // Trailing post-EOI XMP / Motion Photo payload (must be truncated!)
+        jpeg.extend_from_slice(b"TRAILING_XMP_GPS_PAYLOAD");
+
+        // Renamed to .bin — magic-byte dispatch must still strip it
+        let stripped = strip_metadata_strict(&jpeg).expect("valid multi-scan jpeg");
+        assert!(stripped.windows(4).any(|w| w == b"JFIF"));
+        assert!(!stripped.windows(6).any(|w| w == b"SECRET"));
+        assert!(!stripped.windows(6).any(|w| w == b"GPS123"));
+        assert!(!stripped.windows(8).any(|w| w == b"TRAILING"));
+        assert!(stripped.ends_with(&[0xCC, 0xDD, 0xFF, 0xD9]));
     }
 }

@@ -36,14 +36,32 @@ pub struct DeletionTombstone {
 }
 
 impl DeletionTombstone {
-    /// Create and cryptographically sign a deletion tombstone using the owner's SecretKey.
+    /// Create and cryptographically sign a deletion tombstone using the owner's SecretKey
+    /// bound to the default open-swarm domain.
     pub fn create_signed(
         hash: String,
         owner_node_id: String,
         deleted_at: i64,
         secret_key: &iroh::SecretKey,
     ) -> Self {
-        let payload = format!("DELETE:{}:{}", hash, deleted_at);
+        Self::create_signed_for_network(
+            hash,
+            owner_node_id,
+            deleted_at,
+            "/p2pstud/sync/1",
+            secret_key,
+        )
+    }
+
+    /// Create and cryptographically sign a deletion tombstone domain-separated by `network_id` (AUDIT-18).
+    pub fn create_signed_for_network(
+        hash: String,
+        owner_node_id: String,
+        deleted_at: i64,
+        network_id: &str,
+        secret_key: &iroh::SecretKey,
+    ) -> Self {
+        let payload = format!("DELETE:{network_id}:{hash}:{deleted_at}");
         let sig = secret_key.sign(payload.as_bytes());
         let signature = hex::encode(sig.to_bytes());
         Self {
@@ -54,12 +72,17 @@ impl DeletionTombstone {
         }
     }
 
-    /// Verify that the tombstone signature is cryptographically valid and signed by owner_node_id.
+    /// Verify that the tombstone signature is cryptographically valid for the default open-swarm domain.
     pub fn verify(&self) -> bool {
+        self.verify_for_network("/p2pstud/sync/1")
+    }
+
+    /// Verify that the tombstone signature is cryptographically valid and bound to `network_id` (AUDIT-18).
+    pub fn verify_for_network(&self, network_id: &str) -> bool {
         let Ok(pk) = self.owner_node_id.parse::<iroh::PublicKey>() else {
             return false;
         };
-        let payload = format!("DELETE:{}:{}", self.hash, self.deleted_at);
+        let payload = format!("DELETE:{}:{}:{}", network_id, self.hash, self.deleted_at);
         let Ok(sig_bytes) = hex::decode(&self.signature) else {
             return false;
         };
@@ -240,12 +263,13 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
         return Ok(false);
     }
 
-    // 1. Verify cryptographic Ed25519 signature
-    if !tombstone.verify() {
+    // 1. Verify cryptographic Ed25519 signature bound to the active network/swarm domain (AUDIT-18)
+    let net_domain = crate::p2p::sync::get_network_domain(db);
+    if !tombstone.verify_for_network(&net_domain) {
         tracing::warn!(
             hash = %tombstone.hash,
             owner = %tombstone.owner_node_id,
-            "Rejected deletion tombstone with invalid cryptographic signature"
+            "Rejected deletion tombstone with invalid or cross-network cryptographic signature"
         );
         return Ok(false);
     }
@@ -1580,10 +1604,12 @@ pub fn delete_virtual_folder_recursive(
 
             // Generate a signed tombstone for every deleted file so this node never re-accepts it
             if let (Some(our_id), Some(sk)) = (our_node_id, secret_key) {
-                let tombstone = DeletionTombstone::create_signed(
+                let net_domain = crate::p2p::sync::get_network_domain(db);
+                let tombstone = DeletionTombstone::create_signed_for_network(
                     hash.clone(),
                     our_id.to_string(),
                     now_unix(),
+                    &net_domain,
                     sk,
                 );
                 tombstones.push(tombstone);
@@ -1784,11 +1810,17 @@ pub fn store_seeding_receipt(
     issued_at: i64,
     signature: &str,
 ) -> Result<()> {
+    // AUDIT-18: Canonicalize node IDs and reject self-dealing regardless of encoding/case
+    if crate::storage::db::is_matching_node_id(seeder_node_id, recipient_node_id) {
+        return Ok(());
+    }
+    let canonical_seeder = crate::storage::db::to_canonical_node_id(seeder_node_id);
+    let canonical_recipient = crate::storage::db::to_canonical_node_id(recipient_node_id);
     let conn = db.lock();
     conn.execute(
-        "INSERT INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+        "INSERT OR IGNORE INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![hash, seeder_node_id, recipient_node_id, bytes_transferred as i64, issued_at, signature],
+        params![hash, canonical_seeder, canonical_recipient, bytes_transferred as i64, issued_at, signature],
     )?;
     Ok(())
 }
@@ -2450,5 +2482,39 @@ mod tests {
         // Bidi/traversal rejected in create_virtual_folder
         assert!(create_virtual_folder(&db, "../evil").is_err());
         assert!(create_virtual_folder(&db, "dir_\u{202E}evil").is_err());
+    }
+
+    #[test]
+    fn audit_18_cross_network_tombstone_and_receipt_replay_rejected() {
+        let (_dir, db) = make_db();
+        let owner_sk = iroh::SecretKey::generate();
+        let owner_id = owner_sk.public().to_string();
+        let hash = "6666666666666666666666666666666666666666666666666666666666666666";
+
+        // Configure private network A
+        db.set_setting("network_secret", "private-swarm-A").unwrap();
+        upsert_blob(&db, hash, Some("secret.pdf"), 2048, false, Some(&owner_id)).unwrap();
+
+        // Tombstone signed for private-swarm-B must be rejected on private-swarm-A
+        let cross_net_tombstone = DeletionTombstone::create_signed_for_network(
+            hash.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            "/p2pstud/sync/1/different_swarm",
+            &owner_sk,
+        );
+        assert!(!record_deletion_tombstone(&db, &cross_net_tombstone).unwrap());
+        assert!(get_blob(&db, hash).unwrap().is_some());
+
+        // Seeding receipt: duplicate signature is ignored (UNIQUE constraint) and case-variant self-dealing rejected
+        let peer_sk = iroh::SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let ts = now_unix();
+        store_seeding_receipt(&db, hash, &owner_id, &owner_id.to_uppercase(), 1024, ts, "sig_self").unwrap();
+        assert_eq!(count_verified_receipts_for_seeder(&db, &owner_id, ts - 10).unwrap(), 0);
+
+        store_seeding_receipt(&db, hash, &owner_id, &peer_id, 1024, ts, "sig_unique_1").unwrap();
+        store_seeding_receipt(&db, hash, &owner_id, &peer_id, 1024, ts, "sig_unique_1").unwrap();
+        assert_eq!(count_verified_receipts_for_seeder(&db, &owner_id, ts - 10).unwrap(), 1);
     }
 }

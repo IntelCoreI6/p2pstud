@@ -230,6 +230,12 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE quarantine_reports ADD COLUMN reason TEXT;
     "#,
+    // Migration 0020 — AUDIT-18: Deduplicate & enforce UNIQUE(signature) on seeding_receipts
+    r#"
+    DELETE FROM seeding_receipts
+    WHERE id NOT IN (SELECT MIN(id) FROM seeding_receipts GROUP BY signature);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_signature_unique ON seeding_receipts(signature);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {

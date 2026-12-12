@@ -86,8 +86,28 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_fs::init())
+        // SECURITY (AUDIT-14): Block WebView navigations to external origins so untrusted
+        // peer content (e.g. markdown links) can never redirect the app window off-origin.
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
+                .on_navigation(|_window, url| {
+                    let allowed = match url.scheme() {
+                        "tauri" | "about" | "blob" => true,
+                        "http" | "https" => {
+                            let host = url.host_str().unwrap_or("");
+                            host == "tauri.localhost"
+                                || host == "localhost"
+                                || host == "127.0.0.1"
+                        }
+                        _ => false,
+                    };
+                    if !allowed {
+                        tracing::warn!(url = %url, "Blocked off-origin WebView navigation");
+                    }
+                    allowed
+                })
+                .build(),
+        )
         .setup(|app| {
             let data_dir = app
                 .path()

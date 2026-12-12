@@ -3,19 +3,22 @@
 // Discovers swarm peers on the same local network within seconds, completely
 // offline without any external server dependency.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::{Endpoint, SecretKey};
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::sync::Semaphore;
 
 use crate::p2p::network_profile::{
-    get_cached_or_detect_ssid, get_sanitized_our_addr, resolve_network_profile, NetworkProfile,
+    get_cached_or_detect_ssid, get_sanitized_our_addr, is_campus_stealth_active,
+    resolve_network_profile, NetworkProfile,
 };
 use crate::p2p::rendezvous::{
     connect_and_sync_discovered_peer, deobfuscate_ticket, get_active_peer_count,
-    obfuscate_ticket, RendezvousAnnouncement,
+    is_valid_announcement_timestamp, obfuscate_ticket, RendezvousAnnouncement,
 };
 use crate::storage::db::Database;
 
@@ -71,7 +74,8 @@ pub fn start_lan_discovery(
 
         loop {
             let (profile, _) = resolve_network_profile(&db_send, get_cached_or_detect_ssid().as_deref());
-            let is_campus = profile == NetworkProfile::Campus;
+            // AUDIT-12: Gate on both resolved profile and atomic transition flag
+            let is_campus = profile == NetworkProfile::Campus || is_campus_stealth_active();
 
             let peer_count = get_active_peer_count(&db_send, &node_id_broadcast);
             let next_delay = if is_campus {
@@ -122,13 +126,21 @@ pub fn start_lan_discovery(
     let store_recv = store.clone();
 
     tokio::spawn(async move {
+        const MAX_CONCURRENT_LAN_DIALS: usize = 4;
+        const LAN_DIAL_COOLDOWN: Duration = Duration::from_secs(30);
+        const MAX_COOLDOWN_ENTRIES: usize = 256;
+
+        let dial_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LAN_DIALS));
+        let mut peer_cooldowns: HashMap<String, Instant> = HashMap::new();
         let mut buf = [0u8; 4096];
         loop {
             match recv_socket.recv_from(&mut buf).await {
                 Ok((len, from_addr)) => {
                     let (profile, _) = resolve_network_profile(&db_recv, get_cached_or_detect_ssid().as_deref());
-                    // On campus networks, ignore non-loopback broadcast packets to avoid suspicious peer mesh dialing
-                    if profile == NetworkProfile::Campus && !from_addr.ip().is_loopback() {
+                    // On campus networks (or during OS network transition), ignore non-loopback packets
+                    if (profile == NetworkProfile::Campus || is_campus_stealth_active())
+                        && !from_addr.ip().is_loopback()
+                    {
                         continue;
                     }
 
@@ -138,10 +150,33 @@ pub fn start_lan_discovery(
                             .unwrap_or_default()
                             .as_secs();
 
-                        if peer.node_id != our_node_id && peer.timestamp + 300 >= now {
+                        if peer.node_id != our_node_id
+                            && is_valid_announcement_timestamp(peer.timestamp, now)
+                        {
+                            let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
+                            let now_inst = Instant::now();
+                            if let Some(last) = peer_cooldowns.get(&canonical_peer) {
+                                if now_inst.duration_since(*last) < LAN_DIAL_COOLDOWN {
+                                    continue;
+                                }
+                            }
+
                             if !peer.verify() {
                                 continue;
                             }
+
+                            // Bound cooldown map size
+                            if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+                                peer_cooldowns.retain(|_, t| now_inst.duration_since(*t) < LAN_DIAL_COOLDOWN);
+                                if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+                                    continue;
+                                }
+                            }
+                            peer_cooldowns.insert(canonical_peer, now_inst);
+
+                            let Ok(permit) = dial_semaphore.clone().try_acquire_owned() else {
+                                continue;
+                            };
 
                             let secret = db_recv
                                 .get_setting("network_secret")
@@ -151,14 +186,26 @@ pub fn start_lan_discovery(
                             let ticket_str = deobfuscate_ticket(&peer.ticket, &secret)
                                 .unwrap_or(peer.ticket);
 
-                            connect_and_sync_discovered_peer(
-                                &ep_recv,
-                                &db_recv,
-                                &store_recv,
-                                &ticket_str,
-                                &peer.node_id,
-                            )
-                            .await;
+                            let ep_task = ep_recv.clone();
+                            let db_task = db_recv.clone();
+                            let store_task = store_recv.clone();
+                            let peer_id = peer.node_id;
+
+                            // AUDIT-19: Spawn bounded dial task so UDP receive loop never blocks
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    connect_and_sync_discovered_peer(
+                                        &ep_task,
+                                        &db_task,
+                                        &store_task,
+                                        &ticket_str,
+                                        &peer_id,
+                                    ),
+                                )
+                                .await;
+                            });
                         }
                     }
                 }

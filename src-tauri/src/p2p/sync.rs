@@ -147,6 +147,11 @@ pub fn resolve_path_conflict(original_path: &str, short_id: &str) -> String {
     }
 }
 
+/// Return the canonical network/swarm domain string derived from the active sync ALPN (AUDIT-18).
+pub fn get_network_domain(db: &Database) -> String {
+    String::from_utf8_lossy(&get_sync_alpn(db)).into_owned()
+}
+
 pub fn create_receipt_payload(
     hash: &str,
     seeder: &str,
@@ -154,7 +159,18 @@ pub fn create_receipt_payload(
     bytes: u64,
     issued_at: i64,
 ) -> String {
-    format!("receipt:{hash}:{seeder}:{recipient}:{bytes}:{issued_at}")
+    create_receipt_payload_for_network("/p2pstud/sync/1", hash, seeder, recipient, bytes, issued_at)
+}
+
+pub fn create_receipt_payload_for_network(
+    network_id: &str,
+    hash: &str,
+    seeder: &str,
+    recipient: &str,
+    bytes: u64,
+    issued_at: i64,
+) -> String {
+    format!("receipt:{network_id}:{hash}:{seeder}:{recipient}:{bytes}:{issued_at}")
 }
 
 pub fn sign_receipt(secret_key: &SecretKey, payload: &str) -> String {
@@ -561,19 +577,42 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                // 1. Self-dealing check: reject if recipient is seeder
-                if recipient_node_id == seeder_node_id {
+                // 1. Self-dealing check (AUDIT-18): compare canonicalized node IDs (case/encoding safe)
+                if crate::storage::db::is_matching_node_id(&recipient_node_id, &seeder_node_id) {
                     tracing::warn!("Discarded self-dealing seeding receipt");
                     return Ok(None);
                 }
 
-                // 2. Must exist in workspace catalog
-                if get_blob(&self.db, &hash).unwrap_or(None).is_none() {
+                // 2. Must exist in workspace catalog and bytes_transferred must not exceed actual blob size (AUDIT-18)
+                let Some(blob) = get_blob(&self.db, &hash).unwrap_or(None) else {
+                    return Ok(None);
+                };
+                if bytes_transferred == 0 || bytes_transferred > blob.size_bytes {
+                    tracing::warn!(
+                        bytes_transferred,
+                        blob_size = blob.size_bytes,
+                        "Discarded seeding receipt with invalid bytes_transferred"
+                    );
                     return Ok(None);
                 }
 
-                // 3. Cryptographic signature check
-                let payload = create_receipt_payload(&hash, &seeder_node_id, &recipient_node_id, bytes_transferred, issued_at);
+                // 3. Validate issued_at skew (no >5m future timestamps, no >14d stale receipts — AUDIT-18)
+                let now = crate::storage::blob_tracker::now_unix();
+                if issued_at > now.saturating_add(300) || issued_at < now.saturating_sub(14 * 86400) {
+                    tracing::warn!(issued_at, now, "Discarded seeding receipt outside valid timestamp window");
+                    return Ok(None);
+                }
+
+                // 4. Cryptographic signature check bound to active network domain (AUDIT-18)
+                let net_domain = get_network_domain(&self.db);
+                let payload = create_receipt_payload_for_network(
+                    &net_domain,
+                    &hash,
+                    &seeder_node_id,
+                    &recipient_node_id,
+                    bytes_transferred,
+                    issued_at,
+                );
                 if verify_receipt_signature(&recipient_node_id, &payload, &signature_hex) {
                     let _ = crate::storage::blob_tracker::store_seeding_receipt(
                         &self.db,
@@ -586,7 +625,7 @@ impl CatalogSyncHandler {
                     );
                     tracing::info!(seeder = %seeder_node_id, recipient = %recipient_node_id, "Verified and stored bilateral seeding receipt");
                 } else {
-                    tracing::warn!("Discarded seeding receipt with invalid signature");
+                    tracing::warn!("Discarded seeding receipt with invalid or cross-network signature");
                 }
 
                 // TODO(governance): When receipt-based governance is enforced, nodes with 0 verified receipts

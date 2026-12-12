@@ -249,29 +249,26 @@ pub fn spawn_scarcity_worker(
                 Some(&peer_str),
             );
 
-            // 6. In-memory staging download with BLAKE3 verification and bandwidth throttling
+            // 6. Streaming download with Bao/BLAKE3 verification and bandwidth throttling.
+            // AUDIT-13: Avoid buffering the full blob into RAM via get_bytes() (prevents OOM),
+            // and measure actual stored bytes from FsStore status rather than trusting catalog size_bytes.
             let download_res = async {
                 let start_time = tokio::time::Instant::now();
                 let downloader = engine.store.downloader(&engine.endpoint);
                 downloader.download(target_hash, vec![seeder_node_id]).await?;
 
-                let data = engine
-                    .store
-                    .blobs()
-                    .get_bytes(target_hash)
-                    .await?;
-
-                // Verify BLAKE3 hash integrity
-                let actual_hash = iroh_blobs::Hash::new(&data);
-                if actual_hash != target_hash {
-                    anyhow::bail!("BLAKE3 integrity verification failed for auto-replicated blob");
-                }
+                let actual_size = crate::storage::hosting_worker::get_cached_blob_size(
+                    &engine.store,
+                    &target_hash,
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("Auto-replicated blob not complete in local store"))?;
 
                 // If bandwidth cap is active (e.g. 128 KB/s on campus during lecture hours),
                 // throttle pace to enforce average rate limit.
                 if let Some(cap_bps) = bandwidth_cap {
                     if cap_bps > 0 {
-                        let total_bytes = data.len() as u64;
+                        let total_bytes = actual_size;
                         let target_duration = Duration::from_secs_f64(total_bytes as f64 / cap_bps as f64);
                         let elapsed = start_time.elapsed();
                         if elapsed < target_duration {
@@ -291,23 +288,40 @@ pub fn spawn_scarcity_worker(
                                 bandwidth.record_download(remaining_bytes);
                             }
                         } else {
-                            bandwidth.record_download(data.len() as u64);
+                            bandwidth.record_download(actual_size);
                         }
                     } else {
-                        bandwidth.record_download(data.len() as u64);
+                        bandwidth.record_download(actual_size);
                     }
                 } else {
-                    bandwidth.record_download(data.len() as u64);
+                    bandwidth.record_download(actual_size);
                 }
 
-                Ok::<(), anyhow::Error>(())
+                Ok::<u64, anyhow::Error>(actual_size)
             }
             .await;
 
             match download_res {
-                Ok(()) => {
+                Ok(actual_size) => {
                     let _ = remove_resume_queue(&db, &target_blob.hash);
-                    let _ = add_to_today_write_budget(&db, &today_key, target_blob.size_bytes);
+                    // AUDIT-13: Account daily SSD write budget with actual verified bytes.
+                    let _ = add_to_today_write_budget(&db, &today_key, actual_size);
+                    if current_written.saturating_add(actual_size) > daily_budget {
+                        tracing::warn!(
+                            hash = %target_blob.hash,
+                            reported_size = target_blob.size_bytes,
+                            actual_size,
+                            daily_budget,
+                            "Auto-replicated blob actual size exceeded daily SSD write budget — evicting"
+                        );
+                        let _ = engine.store.tags().delete(target_blob.hash.as_bytes()).await;
+                        if let Some(name) = &target_blob.name {
+                            let _ = engine.store.tags().delete(name.as_bytes()).await;
+                        }
+                        let blob_dir = db.resolve_blob_dir();
+                        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &target_blob.hash);
+                        continue;
+                    }
 
                     // Emit toast event to frontend
                     let _ = app.emit(

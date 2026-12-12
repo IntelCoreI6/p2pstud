@@ -2,7 +2,7 @@
 
 - **Baseline Version:** `v0.1.58`
 - **Audit Mode:** Read-only code audit across all four attack surfaces (P2P/Sync/Storage, Filesystem/MotW/ZIP/Metadata, Tauri IPC/Updater/WebView, Campus Stealth/Anti-IDS)
-- **Status:** Critical & High (`AUDIT-01`–`AUDIT-11`) remediated in **Public Safety Iteration 8 (`v0.1.59`)**; Medium & Low (`AUDIT-12`–`AUDIT-21`) open for Iteration 9.
+- **Status:** All 21 findings remediated — Critical & High (`AUDIT-01`–`AUDIT-11`) in **Public Safety Iteration 8 (`v0.1.59`)** and Medium & Low (`AUDIT-12`–`AUDIT-21`) in **Public Safety Iteration 9 (`v0.1.60`)**.
 
 ---
 
@@ -36,18 +36,18 @@
 - [x] `AUDIT-11` — Direct UDP / IP leaks in Campus mode (`reconnect_swarm`, bare `EndpointId` dials & `RelayMode::Disabled` fallback) *(fixed in `v0.1.59`)*
 
 ### Medium
-- [ ] `AUDIT-12` — Network transition & unknown-SSID fail-open bypasses of Campus Stealth
-- [ ] `AUDIT-13` — Untrusted catalog `size_bytes` bypasses auto-hosting quota, SSD write budget & causes OOM
-- [ ] `AUDIT-14` — Unintercepted `<a href>` navigation & Tailwind CSS class injection in `MarkdownEditor.tsx`
-- [ ] `AUDIT-15` — ZIP bomb ratio bypass on spoofed/sub-10MB entries & `export_folder_zip` Zip-Slip sanitizer bypass
-- [ ] `AUDIT-16` — Windows MotW (`Zone.Identifier`) omitted on `export_folder_zip` & silent write failures
-- [ ] `AUDIT-17` — EXIF / privacy metadata leaks in `add_file`, `upload_file_path` & multi-scan / post-EOI JPEGs
-- [ ] `AUDIT-18` — Cross-network tombstone/receipt replay & `SeedingReceipt` self-dealing / unlimited replay
-- [ ] `AUDIT-19` — Rendezvous unbounded HTTP read, eclipse, ticket/`NodeId` mismatch & LAN discovery blocking
+- [x] `AUDIT-12` — Network transition & unknown-SSID fail-open bypasses of Campus Stealth *(fixed in `v0.1.60`)*
+- [x] `AUDIT-13` — Untrusted catalog `size_bytes` bypasses auto-hosting quota, SSD write budget & causes OOM *(fixed in `v0.1.60`)*
+- [x] `AUDIT-14` — Unintercepted `<a href>` navigation & Tailwind CSS class injection in `MarkdownEditor.tsx` *(fixed in `v0.1.60`)*
+- [x] `AUDIT-15` — ZIP bomb ratio bypass on spoofed/sub-10MB entries & `export_folder_zip` Zip-Slip sanitizer bypass *(fixed in `v0.1.60`)*
+- [x] `AUDIT-16` — Windows MotW (`Zone.Identifier`) omitted on `export_folder_zip` & silent write failures *(fixed in `v0.1.59`–`v0.1.60`)*
+- [x] `AUDIT-17` — EXIF / privacy metadata leaks in `add_file`, `upload_file_path` & multi-scan / post-EOI JPEGs *(fixed in `v0.1.60`)*
+- [x] `AUDIT-18` — Cross-network tombstone/receipt replay & `SeedingReceipt` self-dealing / unlimited replay *(fixed in `v0.1.60`)*
+- [x] `AUDIT-19` — Rendezvous unbounded HTTP read, eclipse, ticket/`NodeId` mismatch & LAN discovery blocking *(fixed in `v0.1.60`)*
 
 ### Low
-- [ ] `AUDIT-20` — Unused high-privilege plugins registered & wildcard window capability scope
-- [ ] `AUDIT-21` — Staged `AnchorVoucher::verify` lacks trusted-issuer & network binding
+- [x] `AUDIT-20` — Unused high-privilege plugins registered & wildcard window capability scope *(fixed in `v0.1.60`)*
+- [x] `AUDIT-21` — Staged `AnchorVoucher::verify` lacks trusted-issuer & network binding *(fixed in `v0.1.60`)*
 
 ---
 
