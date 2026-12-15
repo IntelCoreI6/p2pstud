@@ -79,6 +79,8 @@ pub async fn pick_backup_restore_dialog(state: State<'_, AppState>) -> Result<Op
 }
 
 /// Create a secure backup ZIP of identity and SQLite database only (no large blobs).
+/// SECURITY (AUDIT-39): Requires native save-dialog approval for ALL paths (including relative paths)
+/// and resolves the active network database dynamically via `get_network_db_path`.
 #[tauri::command]
 pub async fn export_app_backup(
     dest_path: String,
@@ -91,8 +93,9 @@ pub async fn export_app_backup(
     if dest_path.contains("..") {
         return Err("Directory traversal '..' detected in destination path".to_string());
     }
-    if Path::new(&dest_path).is_absolute() && !state.consume_approved_write_path(&dest_path) {
-        return Err("Security restriction: Folder export destination must be selected via the native save dialog.".to_string());
+    // Single native-dialog approval check covering all backup export destinations (AUDIT-39).
+    if !state.consume_approved_write_path(&dest_path) {
+        return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
     }
 
     let data_dir = app
@@ -101,27 +104,14 @@ pub async fn export_app_backup(
         .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
 
     let key_path = data_dir.join("iroh_secret.key");
-    let db_path = data_dir.join("p2pstud.db");
+    let active_secret = state.db.active_network_secret();
+    let db_path = state.db.get_network_db_path(&active_secret);
 
     if !db_path.exists() {
-        return Err("Database file p2pstud.db not found".to_string());
+        return Err("Active workspace database file not found".to_string());
     }
 
-    let dest = if Path::new(&dest_path).is_absolute() {
-        // SECURITY (AUDIT-09): Absolute backup export destinations must come from the native save dialog.
-        if !state.consume_approved_write_path(&dest_path) {
-            return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
-        }
-        PathBuf::from(&dest_path)
-    } else {
-        let file_name = Path::new(&dest_path)
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("p2pstud-backup.zip"));
-        app.path()
-            .download_dir()
-            .unwrap_or_else(|_| data_dir.clone())
-            .join(file_name)
-    };
+    let dest = PathBuf::from(&dest_path);
 
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -167,6 +157,9 @@ pub async fn export_app_backup(
 }
 
 /// Restore database and identity from a previously exported backup archive.
+/// SECURITY (AUDIT-51): Runs blocking ZIP/DB I/O in `spawn_blocking`, enforces ZIP compression ratio
+/// and symlink checks, validates `iroh_secret.key` is strictly 32 bytes with restricted permissions,
+/// and strips all untrusted settings (stealth, relay, auto-host, updater).
 #[tauri::command]
 pub async fn restore_app_backup(
     file_path: String,
@@ -177,110 +170,158 @@ pub async fn restore_app_backup(
     if !state.consume_approved_read_path(&file_path) {
         return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
     }
-    let path = Path::new(&file_path);
-    if !path.exists() || !path.is_file() {
-        return Err(format!("Backup file '{file_path}' does not exist"));
-    }
-
-    let file = File::open(path).map_err(|e| format!("Cannot open backup file: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid backup ZIP archive: {e}"))?;
 
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+    let db = state.db.clone();
+    let active_db_path = db.get_network_db_path(&db.active_network_secret());
 
-    let mut found_db = false;
-    let mut db_bytes: Option<Vec<u8>> = None;
-    let mut key_bytes: Option<Vec<u8>> = None;
-
-    const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
-    const MAX_BACKUP_KEY_BYTES: u64 = 64 * 1024; // 64 KB
-
-    for i in 0..archive.len().min(100) {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Corrupt entry {i}: {e}"))?;
-        let entry_name = match entry.name() {
-            Ok(n) => n.to_string(),
-            Err(_) => continue,
-        };
-
-        if entry_name == "p2pstud.db" {
-            if found_db {
-                return Err("Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string());
-            }
-            found_db = true;
-            let mut buf = Vec::new();
-            (&mut entry)
-                .take(MAX_BACKUP_DB_BYTES + 1)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed reading p2pstud.db: {e}"))?;
-            if buf.len() as u64 > MAX_BACKUP_DB_BYTES {
-                return Err("Backup archive 'p2pstud.db' exceeds maximum safe size (512 MB)".to_string());
-            }
-            db_bytes = Some(buf);
-        } else if entry_name == "iroh_secret.key" {
-            if key_bytes.is_some() {
-                return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
-            }
-            let mut buf = Vec::new();
-            (&mut entry)
-                .take(MAX_BACKUP_KEY_BYTES + 1)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed reading iroh_secret.key: {e}"))?;
-            if buf.len() as u64 > MAX_BACKUP_KEY_BYTES {
-                return Err("Backup archive 'iroh_secret.key' exceeds maximum safe size".to_string());
-            }
-            key_bytes = Some(buf);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let path = Path::new(&file_path);
+        if !path.exists() || !path.is_file() {
+            return Err(format!("Backup file '{file_path}' does not exist"));
         }
-    }
 
-    if !found_db || db_bytes.is_none() {
-        return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
-    }
+        let file = File::open(path).map_err(|e| format!("Cannot open backup file: {e}"))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("Invalid backup ZIP archive: {e}"))?;
 
-    // Safety backup of existing database before restoring
-    let current_db_path = data_dir.join("p2pstud.db");
-    if current_db_path.exists() {
-        let backup_bak = data_dir.join("p2pstud.db.bak");
-        let _ = std::fs::copy(&current_db_path, backup_bak);
-    }
+        let mut found_db = false;
+        let mut db_bytes: Option<Vec<u8>> = None;
+        let mut key_bytes: Option<Vec<u8>> = None;
 
-    if let Some(db_data) = db_bytes {
-        let temp_staging_path = data_dir.join("p2pstud_restore_staging.tmp");
-        std::fs::write(&temp_staging_path, &db_data)
-            .map_err(|e| format!("Failed to stage restored p2pstud.db: {e}"))?;
+        const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
+        const MAX_BACKUP_KEY_BYTES: u64 = 64; // Ed25519 secret key is strictly 32 bytes
+        const MAX_BACKUP_ZIP_RATIO: u64 = 100;
 
-        // Verify SQLite integrity of restored database before applying
-        {
-            let staging_conn = rusqlite::Connection::open(&temp_staging_path)
-                .map_err(|e| format!("Invalid restored SQLite database: {e}"))?;
-            let integrity: String = staging_conn
-                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-                .map_err(|e| format!("Failed running integrity check on restored database: {e}"))?;
-            if integrity != "ok" {
-                let _ = std::fs::remove_file(&temp_staging_path);
-                return Err(format!("Restored database integrity check failed: {integrity}"));
+        for i in 0..archive.len().min(100) {
+            let mut entry = archive.by_index(i).map_err(|e| format!("Corrupt entry {i}: {e}"))?;
+            if entry.is_symlink() {
+                return Err("Invalid backup archive: symlink entries are not permitted".to_string());
             }
+            let entry_name = match entry.name() {
+                Ok(n) => n.to_string(),
+                Err(_) => continue,
+            };
+            let compressed_size = entry.compressed_size();
 
-            // Safely apply using SQLite online backup API into active connection
-            let mut target_conn = state.db.lock();
-            let backup = rusqlite::backup::Backup::new(&staging_conn, &mut target_conn)
-                .map_err(|e| format!("Failed initializing SQLite backup restore: {e}"))?;
-            backup.run_to_completion(10, std::time::Duration::from_millis(10), None)
-                .map_err(|e| format!("Failed copying restored database pages: {e}"))?;
+            if entry_name == "p2pstud.db" {
+                if found_db {
+                    return Err("Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string());
+                }
+                found_db = true;
+                let mut buf = Vec::new();
+                (&mut entry)
+                    .take(MAX_BACKUP_DB_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Failed reading p2pstud.db: {e}"))?;
+                let actual_len = buf.len() as u64;
+                if actual_len > MAX_BACKUP_DB_BYTES {
+                    return Err("Backup archive 'p2pstud.db' exceeds maximum safe size (512 MB)".to_string());
+                }
+                if actual_len > 1024 * 1024
+                    && (compressed_size == 0 || actual_len / compressed_size > MAX_BACKUP_ZIP_RATIO)
+                {
+                    return Err("Backup archive 'p2pstud.db' exceeded safe compression ratio (zip bomb guard)".to_string());
+                }
+                db_bytes = Some(buf);
+            } else if entry_name == "iroh_secret.key" {
+                if key_bytes.is_some() {
+                    return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
+                }
+                let mut buf = Vec::new();
+                (&mut entry)
+                    .take(MAX_BACKUP_KEY_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Failed reading iroh_secret.key: {e}"))?;
+                if buf.len() != 32 {
+                    return Err("Invalid backup archive: 'iroh_secret.key' must be exactly 32 bytes".to_string());
+                }
+                key_bytes = Some(buf);
+            }
         }
-        let _ = std::fs::remove_file(&temp_staging_path);
-    }
 
-    if let Some(key_data) = key_bytes {
-        let current_key_path = data_dir.join("iroh_secret.key");
-        std::fs::write(&current_key_path, key_data)
-            .map_err(|e| format!("Failed to write restored iroh_secret.key: {e}"))?;
-    }
+        if !found_db || db_bytes.is_none() {
+            return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
+        }
 
-    // SECURITY (AUDIT-03): Strip untrusted updater and custom storage directory keys from
-    // restored backups so a crafted backup archive cannot hijack updates or redirect blob storage.
-    clear_all_untrusted_restored_settings(&state.db);
+        // Safety backup of existing active database before restoring
+        if active_db_path.exists() {
+            let backup_bak = active_db_path.with_extension("db.bak");
+            let _ = std::fs::copy(&active_db_path, backup_bak);
+        }
+
+        if let Some(db_data) = db_bytes {
+            let temp_staging_path = data_dir.join("p2pstud_restore_staging.tmp");
+            std::fs::write(&temp_staging_path, &db_data)
+                .map_err(|e| format!("Failed to stage restored p2pstud.db: {e}"))?;
+
+            // Verify SQLite integrity of restored database before applying
+            {
+                let staging_conn = rusqlite::Connection::open(&temp_staging_path)
+                    .map_err(|e| format!("Invalid restored SQLite database: {e}"))?;
+                let integrity: String = staging_conn
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                    .map_err(|e| format!("Failed running integrity check on restored database: {e}"))?;
+                if integrity != "ok" {
+                    let _ = std::fs::remove_file(&temp_staging_path);
+                    return Err(format!("Restored database integrity check failed: {integrity}"));
+                }
+
+                // Safely apply using SQLite online backup API into active connection
+                let mut target_conn = db.lock();
+                let backup = rusqlite::backup::Backup::new(&staging_conn, &mut target_conn)
+                    .map_err(|e| format!("Failed initializing SQLite backup restore: {e}"))?;
+                backup
+                    .run_to_completion(10, std::time::Duration::from_millis(10), None)
+                    .map_err(|e| format!("Failed copying restored database pages: {e}"))?;
+            }
+            let _ = std::fs::remove_file(&temp_staging_path);
+        }
+
+        if let Some(key_data) = key_bytes {
+            let current_key_path = data_dir.join("iroh_secret.key");
+            let tmp_key_path = data_dir.join("iroh_secret.restore.tmp");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&tmp_key_path)
+                    .map_err(|e| format!("Failed to create restored key file: {e}"))?;
+                f.write_all(&key_data)
+                    .map_err(|e| format!("Failed to write restored iroh_secret.key: {e}"))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&tmp_key_path)
+                    .map_err(|e| format!("Failed to create restored key file: {e}"))?;
+                #[cfg(windows)]
+                crate::p2p::identity::restrict_file_to_current_user(&tmp_key_path)
+                    .map_err(|e| format!("Failed to restrict restored key ACL: {e}"))?;
+                std::fs::write(&tmp_key_path, &key_data)
+                    .map_err(|e| format!("Failed to write restored iroh_secret.key: {e}"))?;
+            }
+            std::fs::rename(&tmp_key_path, &current_key_path)
+                .map_err(|e| format!("Failed to install restored iroh_secret.key: {e}"))?;
+        }
+
+        // SECURITY (AUDIT-03, AUDIT-51): Strip untrusted updater, stealth, relay, auto-host,
+        // and custom storage directory keys from restored backups.
+        clear_all_untrusted_restored_settings(&db);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Restore worker failed: {e}"))??;
 
     tracing::info!("Workspace backup successfully restored");
     Ok("Backup restored successfully. Please restart the application to reload the restored catalog and identity.".to_string())
@@ -394,13 +435,16 @@ pub async fn export_folder_zip(
         })
         .collect();
 
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
+    let store = {
+        let guard = state.engine.read().await;
+        guard.as_ref().ok_or("Iroh engine not yet started")?.store.clone()
+    };
 
     let dest = if Path::new(&dest_path).is_absolute() {
-        // SECURITY (AUDIT-09): Absolute backup export destinations must come from the native save dialog.
+        // SECURITY (AUDIT-09): Absolute folder export destinations must come from the native save dialog.
         if !state.consume_approved_write_path(&dest_path) {
-            return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
+            return Err("Security restriction: Export destination path must be selected via the native save dialog.".to_string());
         }
         PathBuf::from(&dest_path)
     } else {
@@ -417,7 +461,7 @@ pub async fn export_folder_zip(
     }
 
     let file = File::create(&dest).map_err(|e| format!("Failed to create export ZIP: {e}"))?;
-    let mut zip = ZipWriter::new(file);
+    let zip = std::sync::Arc::new(std::sync::Mutex::new(Some(ZipWriter::new(file))));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     let total = folder_blobs.len() as u32;
@@ -438,12 +482,21 @@ pub async fn export_folder_zip(
         };
 
         if let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() {
-            if let Ok(data_bytes) = engine.store.blobs().get_bytes(hash).await {
+            if let Ok(data_bytes) = store.blobs().get_bytes(hash).await {
                 if !data_bytes.is_empty() {
-                    zip.start_file(&safe_zip_entry, options)
-                        .map_err(|e| format!("Failed to add '{safe_zip_entry}' to ZIP: {e}"))?;
-                    zip.write_all(&data_bytes)
-                        .map_err(|e| format!("Failed to write content for '{safe_zip_entry}': {e}"))?;
+                    let zip_ref = zip.clone();
+                    let entry_name = safe_zip_entry.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                        let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                        z.start_file(&entry_name, options)
+                            .map_err(|e| format!("Failed to add '{entry_name}' to ZIP: {e}"))?;
+                        z.write_all(&data_bytes)
+                            .map_err(|e| format!("Failed to write content for '{entry_name}': {e}"))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| format!("ZIP write worker failed: {e}"))??;
                 }
             }
         }
@@ -457,9 +510,19 @@ pub async fn export_folder_zip(
         let _ = app.emit("export-progress", ExportProgress { done, total });
     }
 
-    zip.finish().map_err(|e| format!("Failed to finalize export ZIP: {e}"))?;
+    let zip_ref = zip.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+        let z = guard.take().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+        z.finish().map_err(|e| format!("Failed to finalize export ZIP: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("ZIP finalize worker failed: {e}"))??;
+
     if let Err(e) = crate::commands::file_cmds::attach_windows_zone_identifier(&dest) {
-        tracing::warn!(dest = %dest.display(), error = %e, "Failed to attach Mark-of-the-Web to exported folder ZIP");
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("Security restriction: {e}. Exported ZIP removed."));
     }
     Ok(())
 }
@@ -497,9 +560,12 @@ fn clear_staged_update_settings(db: &Database) {
     let _ = db.set_setting("update_pending", "false");
     let _ = db.delete_setting("update_installer_path");
     let _ = db.delete_setting("update_installer_hash");
+    let _ = db.delete_setting("update_installer_sig");
+    let _ = db.delete_setting("update_installer_sha256");
 }
 
-/// Clear all updater and custom storage path settings after restoring an untrusted backup (AUDIT-03).
+/// Clear all updater, stealth, relay, auto-host, and custom storage path settings after restoring
+/// an untrusted backup (AUDIT-03, AUDIT-51).
 fn clear_all_untrusted_restored_settings(db: &Database) {
     clear_staged_update_settings(db);
     for key in [
@@ -508,6 +574,11 @@ fn clear_all_untrusted_restored_settings(db: &Database) {
         "update_asset_size",
         "update_target_version",
         "custom_blob_dir",
+        "relay_url",
+        "rendezvous_url",
+        "bootstrap_peer",
+        "auto_host_public_files",
+        "network_ssid_rules",
     ] {
         let _ = db.delete_setting(key);
     }
@@ -552,26 +623,130 @@ fn validate_update_redirect_url(url: &reqwest::Url) -> bool {
     }
 }
 
-/// Reduce a GitHub release asset name to a safe bare file name.
+/// Reduce a GitHub release asset name to a safe bare file name using a strict ASCII allowlist.
+/// SECURITY (AUDIT-23): Blocks Unicode smart quotes (`\u{2018}`-`\u{201B}`), shell metacharacters,
+/// whitespace, Bidi chars, and path separators.
 fn sanitize_update_asset_name(raw: &str) -> Option<String> {
     let name = Path::new(raw.trim()).file_name()?.to_string_lossy().to_string();
-    let name = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
-    if name.is_empty() || name == "." || name == ".." {
+    let name = name.trim_end_matches('.').to_string();
+    if name.is_empty() || name == "." || name == ".." || name.len() > 128 {
         return None;
     }
-    let invalid = name.chars().any(|c| {
-        c.is_control()
-            || crate::storage::path_utils::BIDI_CONTROL_CHARS.contains(&c)
-            || matches!(
-                c,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '\'' | '`' | '$' | ';' | '<' | '>' | '|'
-            )
-    });
-    if invalid {
-        None
-    } else {
+    let valid = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if valid {
         Some(name)
+    } else {
+        None
     }
+}
+
+/// Pinned Ed25519 publisher public key (hex/base32 `iroh::PublicKey`) embedded at build time
+/// via `P2PSTUD_RELEASE_SIGNING_PUBKEY` (AUDIT-22).
+const RELEASE_SIGNING_PUBKEY: Option<&str> = option_env!("P2PSTUD_RELEASE_SIGNING_PUBKEY");
+
+/// Maximum allowed installer download size (250 MB — AUDIT-53).
+const MAX_UPDATE_INSTALLER_BYTES: u64 = 250 * 1024 * 1024;
+
+/// Verify an Ed25519 release signature over `p2pstud-release-v1:{asset_name}:{blake3_hex}` (AUDIT-22).
+fn verify_release_signature(
+    asset_name: &str,
+    blake3_hex: &str,
+    sig_hex: &str,
+    pubkey_str: &str,
+) -> Result<(), String> {
+    let pubkey: iroh::PublicKey = pubkey_str
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid embedded release-signing public key".to_string())?;
+    let sig_bytes = hex::decode(sig_hex.trim())
+        .map_err(|_| "Release signature is not valid hex".to_string())?;
+    if sig_bytes.len() != 64 {
+        return Err("Release signature must be 64 bytes (128 hex chars)".to_string());
+    }
+    let mut arr = [0u8; 64];
+    arr.copy_from_slice(&sig_bytes);
+    let sig = iroh::Signature::from_bytes(&arr);
+    let payload = format!("p2pstud-release-v1:{asset_name}:{blake3_hex}");
+    pubkey
+        .verify(payload.as_bytes(), &sig)
+        .map_err(|_| "Cryptographic Ed25519 release signature verification failed!".to_string())
+}
+
+/// Minimal zero-dependency FIPS 180-4 SHA-256 streaming hasher for Windows `Get-FileHash`
+/// TOCTOU re-verification inside the updater script (AUDIT-24).
+fn sha256_file_streaming(path: &Path) -> Result<String, String> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    };
+
+    let mut file = File::open(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut pending = Vec::with_capacity(128);
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        pending.extend_from_slice(&buf[..n]);
+        while pending.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&pending[..64]);
+            compress(&mut h, &block);
+            pending.drain(..64);
+        }
+    }
+    pending.push(0x80);
+    while (pending.len() % 64) != 56 {
+        pending.push(0x00);
+    }
+    pending.extend_from_slice(&(total_bytes.saturating_mul(8)).to_be_bytes());
+    for chunk in pending.chunks_exact(64) {
+        let mut block = [0u8; 64];
+        block.copy_from_slice(chunk);
+        compress(&mut h, &block);
+    }
+    Ok(h.iter().map(|v| format!("{v:08X}")).collect())
 }
 
 /// Stream a file through BLAKE3 and return its hex digest (matches `iroh_blobs::Hash`).
@@ -967,7 +1142,7 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
     tracing::info!(url = %validated_url, dest = %dest_path.display(), "Downloading application update installer");
 
     let mut resp = client
-        .get(validated_url)
+        .get(validated_url.clone())
         .header("User-Agent", "p2pstud")
         .send()
         .await
@@ -978,6 +1153,11 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
     }
 
     let total_size = resp.content_length().unwrap_or(0);
+    if total_size > MAX_UPDATE_INSTALLER_BYTES {
+        return Err(format!(
+            "Update installer size ({total_size} bytes) exceeds maximum allowed limit ({MAX_UPDATE_INSTALLER_BYTES} bytes)"
+        ));
+    }
     let mut downloaded: u64 = 0;
 
     use tokio::io::AsyncWriteExt;
@@ -1001,11 +1181,17 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
         .await
         .map_err(|e| format!("Error downloading update chunk: {e}"))?
     {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        // SECURITY (AUDIT-53): Enforce hard maximum byte cap during streaming download
+        if downloaded > MAX_UPDATE_INSTALLER_BYTES {
+            drop(dest_file);
+            let _ = tokio::fs::remove_file(&dest_path).await;
+            return Err("Update download aborted: exceeded 250 MB safety limit".to_string());
+        }
         dest_file
             .write_all(&chunk)
             .await
             .map_err(|e| format!("Failed writing chunk to disk: {e}"))?;
-        downloaded += chunk.len() as u64;
 
         let pct = if total_size > 0 {
             (downloaded as f64 / total_size as f64) * 100.0
@@ -1032,20 +1218,70 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
         .map_err(|e| format!("Failed to flush update file: {e}"))?;
     drop(dest_file);
 
-    // Hash on a blocking thread while streaming, so a ~15 MB installer is never fully
-    // buffered in memory just to verify it.
+    // Hash on a blocking thread while streaming (BLAKE3 for Ed25519 signature + SHA-256 for Windows TOCTOU guard).
     let hash_path = dest_path.clone();
-    let hash = tokio::task::spawn_blocking(move || hash_file_streaming(&hash_path))
+    let (hash, sha256_hex) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+        let b3 = hash_file_streaming(&hash_path)?;
+        let s256 = sha256_file_streaming(&hash_path)?;
+        Ok((b3, s256))
+    })
+    .await
+    .map_err(|e| format!("Installer verification worker failed: {e}"))??;
+
+    // SECURITY (AUDIT-22): Require cryptographic Ed25519 release signature verification
+    // against the pinned publisher public key embedded in the binary (fail closed).
+    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        clear_staged_update_settings(&state.db);
+        return Err(
+            "Security restriction: This build has no pinned release-signing public key (P2PSTUD_RELEASE_SIGNING_PUBKEY). Refusing to stage an unsigned update; please update manually from GitHub Releases."
+                .to_string(),
+        );
+    };
+
+    let sig_url_str = format!("{validated_url}.sig");
+    let sig_url = validate_update_download_url(&sig_url_str)?;
+    let sig_resp = client
+        .get(sig_url)
+        .header("User-Agent", "p2pstud")
+        .send()
         .await
-        .map_err(|e| format!("Installer verification worker failed: {e}"))??;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&dest_path);
+            format!("Failed to download release signature (.sig): {e}")
+        })?;
+    if !sig_resp.status().is_success() {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        clear_staged_update_settings(&state.db);
+        return Err(format!(
+            "Security restriction: Release signature (.sig) missing (HTTP {}). Refusing unsigned update.",
+            sig_resp.status()
+        ));
+    }
+    let sig_text = sig_resp
+        .text()
+        .await
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&dest_path);
+            format!("Failed reading release signature: {e}")
+        })?;
+    let sig_hex = sig_text.trim().to_string();
+
+    if let Err(e) = verify_release_signature(&asset_name, &hash, &sig_hex, pubkey_str) {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        clear_staged_update_settings(&state.db);
+        return Err(format!("Security verification failed: {e}"));
+    }
 
     let _ = state.db.set_setting("update_installer_path", &dest_path.to_string_lossy());
     let _ = state.db.set_setting("update_installer_hash", &hash);
+    let _ = state.db.set_setting("update_installer_sig", &sig_hex);
+    let _ = state.db.set_setting("update_installer_sha256", &sha256_hex);
     let _ = state.db.set_setting("update_pending", "true");
     let _ = app.emit("update-downloaded", ());
 
-    tracing::info!(dest = %dest_path.display(), hash = %hash, "Application update successfully downloaded and staged");
-    Ok("Update downloaded and verified. Ready to apply.".to_string())
+    tracing::info!(dest = %dest_path.display(), hash = %hash, "Application update cryptographically verified and staged");
+    Ok("Update downloaded and cryptographically verified. Ready to apply.".to_string())
 }
 
 /// Apply the pending update by spawning the installer and exiting the app.
@@ -1079,7 +1315,12 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         return Err("Security violation: installer is located outside the updates directory".to_string());
     }
 
-    // Security check 2: Verify binary hash matches update_installer_hash recorded during download
+    // Security check 2 (AUDIT-22): Verify binary hash AND Ed25519 signature against pinned public key.
+    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
+        clear_staged_update_settings(&state.db);
+        let _ = std::fs::remove_file(&canonical_installer);
+        return Err("Security restriction: Missing embedded release-signing public key; refusing to execute unverified installer.".to_string());
+    };
     let expected_hash = match state.db.get_setting("update_installer_hash").map_err(|e| e.to_string())? {
         Some(hash) if !hash.trim().is_empty() => hash,
         _ => {
@@ -1087,135 +1328,148 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
             return Err("Missing verified hash for pending update; please check for updates again.".to_string());
         }
     };
+    let expected_sig = match state.db.get_setting("update_installer_sig").map_err(|e| e.to_string())? {
+        Some(sig) if !sig.trim().is_empty() => sig,
+        _ => {
+            clear_staged_update_settings(&state.db);
+            let _ = std::fs::remove_file(&canonical_installer);
+            return Err("Missing cryptographic signature for pending update; refusing to execute.".to_string());
+        }
+    };
+    let installer_file_name = canonical_installer
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(sanitize_update_asset_name)
+        .ok_or_else(|| {
+            clear_staged_update_settings(&state.db);
+            "Invalid staged installer filename".to_string()
+        })?;
 
     let hash_path = canonical_installer.clone();
-    let actual_hash = tokio::task::spawn_blocking(move || hash_file_streaming(&hash_path))
-        .await
-        .map_err(|e| format!("Installer verification worker failed: {e}"))??;
+    let (actual_hash, actual_sha256) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+        let b3 = hash_file_streaming(&hash_path)?;
+        let s256 = sha256_file_streaming(&hash_path)?;
+        Ok((b3, s256))
+    })
+    .await
+    .map_err(|e| format!("Installer verification worker failed: {e}"))??;
     if actual_hash != expected_hash {
         clear_staged_update_settings(&state.db);
         let _ = std::fs::remove_file(&canonical_installer);
         return Err("Security verification failed: staged installer binary checksum does not match expected release digest!".to_string());
     }
+    if let Err(e) = verify_release_signature(&installer_file_name, &actual_hash, &expected_sig, pubkey_str) {
+        clear_staged_update_settings(&state.db);
+        let _ = std::fs::remove_file(&canonical_installer);
+        return Err(format!("Security verification failed: {e}"));
+    }
 
-    tracing::info!(path = %canonical_installer.display(), "Launching installer and restarting application");
+    #[cfg(not(target_os = "windows"))]
+    let _ = actual_sha256;
+
+    tracing::info!(path = %canonical_installer.display(), "Launching cryptographically verified installer and restarting application");
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
-        let pid = std::process::id();
+        let pid = std::process::id().to_string();
         let current_exe = std::env::current_exe()
             .unwrap_or_else(|_| PathBuf::from("p2pstud.exe"))
             .to_string_lossy()
-            .replace('\'', "''");
+            .to_string();
 
         let clean_installer_str = canonical_installer
             .to_string_lossy()
             .trim_start_matches(r"\\?\")
-            .replace('\'', "''");
+            .to_string();
 
+        // SECURITY (AUDIT-23 & AUDIT-24): Never interpolate file paths into PowerShell `-Command`.
+        // Pass all paths and expected SHA-256 via environment variables and re-verify SHA-256
+        // inside PowerShell immediately before execution to defeat TOCTOU swaps.
         let lower_installer = clean_installer_str.to_lowercase();
-        let script = if lower_installer.ends_with(".msi") {
-            format!(
-                "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
-                 Clear-Host; \
-                 Write-Host '===================================================' -ForegroundColor Cyan; \
-                 Write-Host '   P2P Campus Workspace Updater' -ForegroundColor Cyan; \
-                 Write-Host '===================================================' -ForegroundColor Cyan; \
-                 Write-Host ''; \
-                 Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
-                 try {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }} catch {{}}; \
-                 Start-Sleep -Milliseconds 600; \
-                 Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 600; \
-                 Write-Host 'Applying MSI update silently...' -ForegroundColor Green; \
-                 $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', '\"{}\"', '/quiet', '/norestart' -Wait -PassThru; \
-                 Write-Host \"Installer finished with exit code $($proc.ExitCode).\" -ForegroundColor Cyan; \
-                 Remove-Item -LiteralPath '{clean_installer_str}' -Force -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 800; \
-                 $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
-                 $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
-                 $target = '{current_exe}'; \
-                 if (Test-Path $f1) {{ $target = $f1 }} elseif (Test-Path $f2) {{ $target = $f2 }}; \
-                 if (Test-Path $target) {{ Write-Host \"Relaunching $target...\" -ForegroundColor Green; Start-Process -FilePath $target }}",
-                clean_installer_str
-            )
+        let script: &str = if lower_installer.ends_with(".msi") {
+            "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
+             Clear-Host; \
+             Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
+             try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
+             Start-Sleep -Milliseconds 600; \
+             Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 600; \
+             $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
+             if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
+             Write-Host 'Applying MSI update silently...' -ForegroundColor Green; \
+             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $env:P2PSTUD_INSTALLER, '/quiet', '/norestart' -Wait -PassThru; \
+             Write-Host \"Installer finished with exit code $($proc.ExitCode).\" -ForegroundColor Cyan; \
+             Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 800; \
+             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
+             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
+             $target = $env:P2PSTUD_CURRENT_EXE; \
+             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
+             if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }"
         } else if lower_installer.ends_with("-setup.exe") {
-            format!(
-                "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
-                 Clear-Host; \
-                 Write-Host '===================================================' -ForegroundColor Cyan; \
-                 Write-Host '   P2P Campus Workspace Updater' -ForegroundColor Cyan; \
-                 Write-Host '===================================================' -ForegroundColor Cyan; \
-                 Write-Host ''; \
-                 Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
-                 try {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }} catch {{}}; \
-                 Start-Sleep -Milliseconds 600; \
-                 Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 600; \
-                 Write-Host 'Applying update silently...' -ForegroundColor Green; \
-                 $proc = Start-Process -FilePath '{clean_installer_str}' -ArgumentList '/S' -Wait -PassThru; \
-                 Write-Host \"Setup completed (Exit code: $($proc.ExitCode)).\" -ForegroundColor Cyan; \
-                 Remove-Item -LiteralPath '{clean_installer_str}' -Force -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 800; \
-                 $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
-                 $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
-                 $target = '{current_exe}'; \
-                 if (Test-Path $f1) {{ $target = $f1 }} elseif (Test-Path $f2) {{ $target = $f2 }}; \
-                 if (Test-Path $target) {{ \
-                     Write-Host \"Relaunching updated application ($target)...\" -ForegroundColor Green; \
-                     Start-Process -FilePath $target; \
-                 }} else {{ \
-                     Start-Process -FilePath '{clean_installer_str}' -ArgumentList '/S'; \
-                 }}",
-            )
+            "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
+             Clear-Host; \
+             Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
+             try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
+             Start-Sleep -Milliseconds 600; \
+             Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 600; \
+             $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
+             if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
+             Write-Host 'Applying update silently...' -ForegroundColor Green; \
+             $proc = Start-Process -FilePath $env:P2PSTUD_INSTALLER -ArgumentList '/S' -Wait -PassThru; \
+             Write-Host \"Setup completed (Exit code: $($proc.ExitCode)).\" -ForegroundColor Cyan; \
+             Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 800; \
+             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
+             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
+             $target = $env:P2PSTUD_CURRENT_EXE; \
+             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
+             if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }"
         } else {
-            // Direct standalone binary replacement (.exe)
-            format!(
-                "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
-                 Clear-Host; \
-                 Write-Host '===================================================' -ForegroundColor Cyan; \
-                 Write-Host '   P2P Campus Workspace Updater' -ForegroundColor Cyan; \
-                 Write-Host '===================================================' -ForegroundColor Cyan; \
-                 Write-Host ''; \
-                 Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
-                 try {{ Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue }} catch {{}}; \
-                 Start-Sleep -Milliseconds 600; \
-                 Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 600; \
-                 $target = '{current_exe}'; \
-                 $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
-                 $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
-                 if (Test-Path $f1) {{ $target = $f1 }} elseif (Test-Path $f2) {{ $target = $f2 }}; \
-                 Write-Host \"Replacing application binary ($target)...\" -ForegroundColor Green; \
-                 $replaced = $false; \
-                 for ($i = 0; $i -lt 20; $i++) {{ \
-                     try {{ \
-                         Copy-Item -Path '{clean_installer_str}' -Destination $target -Force; \
-                         $replaced = $true; \
-                         break; \
-                     }} catch {{ \
-                         Start-Sleep -Milliseconds 300; \
-                     }} \
-                 }}; \
-                 if ($replaced) {{ \
-                     Write-Host 'Binary successfully updated! Relaunching application...' -ForegroundColor Green; \
-                     Remove-Item -LiteralPath '{clean_installer_str}' -Force -ErrorAction SilentlyContinue; \
-                     Start-Process -FilePath $target; \
-                 }} else {{ \
-                     Write-Host 'Failed to overwrite binary. Relaunching existing executable...' -ForegroundColor Red; \
-                     Start-Sleep -Seconds 2; \
-                     Start-Process -FilePath $target; \
-                 }}",
-            )
+            "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
+             Clear-Host; \
+             Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
+             try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
+             Start-Sleep -Milliseconds 600; \
+             Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 600; \
+             $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
+             if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
+             $target = $env:P2PSTUD_CURRENT_EXE; \
+             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
+             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
+             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
+             $replaced = $false; \
+             for ($i = 0; $i -lt 20; $i++) { \
+                 try { \
+                     Copy-Item -LiteralPath $env:P2PSTUD_INSTALLER -Destination $target -Force; \
+                     $replaced = $true; \
+                     break; \
+                 } catch { \
+                     Start-Sleep -Milliseconds 300; \
+                 } \
+             }; \
+             if ($replaced) { \
+                 Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
+                 Start-Process -FilePath $target; \
+             } else { \
+                 Start-Sleep -Seconds 2; \
+                 if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }; \
+             }"
         };
 
         let spawn_res = std::process::Command::new("powershell.exe")
             .arg("-NoProfile")
             .arg("-Command")
-            .arg(&script)
+            .arg(script)
+            .env("P2PSTUD_INSTALLER", &clean_installer_str)
+            .env("P2PSTUD_CURRENT_EXE", &current_exe)
+            .env("P2PSTUD_PID", &pid)
+            .env("P2PSTUD_EXPECTED_SHA256", &actual_sha256)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();
 
@@ -1238,6 +1492,43 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
     {
         let lower_installer = canonical_installer.to_string_lossy().to_lowercase();
         if lower_installer.ends_with(".tar.gz") || lower_installer.ends_with(".tgz") {
+            // SECURITY (AUDIT-24): Inspect tar archive entries before extracting:
+            // 1. `tar -tvzf` detects symlink (`l`) and hardlink (`h`) entries.
+            // 2. `tar -tzf` returns exact entry paths (preserving spaces) to reject absolute paths and `..`.
+            let verbose_out = std::process::Command::new("tar")
+                .arg("-tvzf")
+                .arg(&canonical_installer)
+                .output()
+                .map_err(|e| format!("Failed to inspect tar archive metadata: {e}"))?;
+            let names_out = std::process::Command::new("tar")
+                .arg("-tzf")
+                .arg(&canonical_installer)
+                .output()
+                .map_err(|e| format!("Failed to inspect tar archive entries: {e}"))?;
+            if !verbose_out.status.success() || !names_out.status.success() {
+                clear_staged_update_settings(&state.db);
+                return Err("Refusing to extract corrupt or unreadable tar archive".to_string());
+            }
+            for line in String::from_utf8_lossy(&verbose_out.stdout).lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('l') || trimmed.starts_with('h') {
+                    clear_staged_update_settings(&state.db);
+                    return Err("Security restriction: Update tar archive contains forbidden symlink/hardlink entry".to_string());
+                }
+            }
+            for entry_path in String::from_utf8_lossy(&names_out.stdout).lines() {
+                let trimmed = entry_path.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with('/')
+                    || trimmed.contains('\\')
+                    || trimmed.split('/').any(|s| s == "..")
+                {
+                    clear_staged_update_settings(&state.db);
+                    return Err("Security restriction: Update tar archive contains path traversal entry".to_string());
+                }
+            }
             let _ = std::process::Command::new("tar")
                 .arg("-xzf")
                 .arg(&canonical_installer)
@@ -1311,7 +1602,7 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        app.restart();
+        _app.restart();
         Ok(())
     }
 }

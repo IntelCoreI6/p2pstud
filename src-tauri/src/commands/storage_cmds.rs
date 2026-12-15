@@ -278,15 +278,31 @@ pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings,
     })
 }
 
+/// Validate a user-supplied relay URL setting (AUDIT-45).
+fn validate_relay_setting(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("global")
+        || trimmed.eq_ignore_ascii_case("eu")
+    {
+        return Ok(trimmed.to_string());
+    }
+    crate::p2p::relay::validate_https_remote_url(trimmed)
+        .map_err(|e| format!("Invalid relay URL: {e}"))?;
+    Ok(trimmed.to_string())
+}
+
 /// Save updated application settings.
 #[tauri::command]
 pub async fn update_app_settings(
     settings: AppSettings,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let valid_relay = validate_relay_setting(&settings.relay_url)?;
     state
         .db
-        .set_setting("relay_url", &settings.relay_url)
+        .set_setting("relay_url", &valid_relay)
         .map_err(|e| e.to_string())?;
 
     state
@@ -302,10 +318,19 @@ pub async fn update_app_settings(
         .set_setting("full_mirror", &settings.full_mirror.to_string())
         .map_err(|e| e.to_string())?;
 
-    state
-        .db
-        .set_setting("network_secret", settings.network_secret.trim())
-        .map_err(|e| e.to_string())?;
+    // SECURITY (AUDIT-51): Never mutate `network_secret` in-place inside a different network's DB.
+    // Delegate network switches cleanly through `switch_network` + `update_network_alpn`.
+    let requested_secret = settings.network_secret.trim();
+    if requested_secret != state.db.active_network_secret() {
+        state
+            .db
+            .switch_network(requested_secret)
+            .map_err(|e| e.to_string())?;
+        let mut guard = state.engine.write().await;
+        if let Some(engine) = guard.as_mut() {
+            engine.update_network_alpn(state.db.clone());
+        }
+    }
 
     if let Some(ref ob) = settings.onboarding_complete {
         state
@@ -497,18 +522,33 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 }
 
 /// Purge all unpinned cached blobs from disk to immediately free space.
+/// SECURITY (AUDIT-53): Protects sole-seed files so purging cache never destroys the only copy in the swarm.
 #[tauri::command]
 pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
     let unpinned = oldest_unpinned(&state.db, 10_000).map_err(|e| e.to_string())?;
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    let (store, our_node_id) = {
+        let guard = state.engine.read().await;
+        let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+        (engine.store.clone(), engine.node_id().to_string())
+    };
+
+    let sole_seeds: std::collections::HashSet<String> =
+        crate::storage::blob_tracker::get_sole_seed_files(&state.db, &our_node_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.hash)
+            .collect();
 
     let blob_dir = state.db.resolve_blob_dir();
     let mut freed_bytes: u64 = 0;
     for blob in unpinned {
-        let _ = engine.store.tags().delete(blob.hash.as_bytes()).await;
+        if sole_seeds.contains(&blob.hash) {
+            tracing::debug!(hash = %blob.hash, "Skipping sole-seed file during cache purge");
+            continue;
+        }
+        let _ = store.tags().delete(blob.hash.as_bytes()).await;
         if let Some(name) = &blob.name {
-            let _ = engine.store.tags().delete(name.as_bytes()).await;
+            let _ = store.tags().delete(name.as_bytes()).await;
         }
         let _ = delete_blob(&state.db, &blob.hash);
         crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &blob.hash);
@@ -520,7 +560,7 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
         freed_bytes += orphaned_freed;
     }
 
-    tracing::info!(freed_bytes, "Purged unpinned cache");
+    tracing::info!(freed_bytes, "Purged unpinned cache (preserving sole-seed files)");
     Ok(freed_bytes)
 }
 
@@ -649,7 +689,25 @@ pub async fn get_cache_directory(
     Ok(data_dir.join("blobs").to_string_lossy().to_string())
 }
 
+/// Open a native OS folder picker to authorize a custom blob cache directory (AUDIT-34).
+#[tauri::command]
+pub async fn pick_cache_directory(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("Select Cache Storage Folder")
+        .pick_folder()
+        .await;
+    if let Some(folder) = handle {
+        let path_str = folder.path().to_string_lossy().to_string();
+        state.approve_write_path(&path_str);
+        Ok(Some(path_str))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Configure a custom storage location for cache and seeded files (e.g. secondary drive or external SSD).
+/// SECURITY (AUDIT-34): Requires native folder-picker approval, blocks UNC/network paths (preventing
+/// outbound SMB/NTLM credential leaks), blocks symlinks, and blocks subdirectories of protected system paths.
 #[tauri::command]
 pub async fn set_cache_directory(
     path: String,
@@ -664,6 +722,14 @@ pub async fn set_cache_directory(
     if trimmed.contains('\0') {
         return Err("Path contains null byte".to_string());
     }
+    // Reject Windows UNC / extended device paths (`\\server\share`, `\\?\...`, `//server/share`)
+    // before touching the filesystem to prevent outbound SMB/Net-NTLMv2 leaks.
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("Security restriction: Network/UNC paths are not permitted for cache storage".to_string());
+    }
+    if !state.consume_approved_write_path(trimmed) {
+        return Err("Security restriction: Cache directory must be selected via the native folder picker.".to_string());
+    }
     let dir = std::path::PathBuf::from(trimmed);
     if !dir.is_absolute() {
         return Err("Custom cache directory must be an absolute path".to_string());
@@ -676,16 +742,38 @@ pub async fn set_cache_directory(
     }
     let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
     let lower_trimmed = lower.trim_end_matches('/');
-    if lower_trimmed.is_empty()
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "c:/windows",
+        "c:/program files",
+        "c:/programdata",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/boot",
+        "/sys",
+        "/proc",
+        "/dev",
+        "/system",
+        "/library",
+        "/var",
+        "/lib",
+    ];
+    let is_protected = lower_trimmed.is_empty()
         || lower_trimmed == "c:"
-        || lower_trimmed.starts_with("c:/windows")
-        || lower_trimmed.starts_with("c:/program files")
-        || matches!(
-            lower_trimmed,
-            "/etc" | "/usr" | "/bin" | "/sbin" | "/boot" | "/sys" | "/proc" | "/dev" | "/system"
-        )
-    {
-        return Err("Refusing to use a protected system directory for blob cache storage".to_string());
+        || PROTECTED_PREFIXES
+            .iter()
+            .any(|p| lower_trimmed == *p || lower_trimmed.starts_with(&format!("{p}/")))
+        || lower_trimmed.contains("/.ssh")
+        || lower_trimmed.contains("/.gnupg")
+        || lower_trimmed.contains("/.aws");
+    if is_protected {
+        return Err("Refusing to use a protected system or credential directory for blob cache storage".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return Err("Security restriction: Symlinked cache directories are not permitted".to_string());
+        }
     }
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Cannot create or access directory {}: {}", dir.display(), e))?;
@@ -694,14 +782,15 @@ pub async fn set_cache_directory(
     Ok(trimmed.to_string())
 }
 
-/// Set custom relay server URL.
+/// Set custom relay server URL (AUDIT-45: enforces https:// and rejects private/loopback hosts).
 #[tauri::command]
 pub async fn set_relay_url(relay_url: String, state: State<'_, AppState>) -> Result<(), String> {
+    let valid_relay = validate_relay_setting(&relay_url)?;
     state
         .db
-        .set_setting("relay_url", relay_url.trim())
+        .set_setting("relay_url", &valid_relay)
         .map_err(|e| e.to_string())?;
-    tracing::info!(relay = %relay_url, "Saved relay URL setting");
+    tracing::info!(relay = %valid_relay, "Saved relay URL setting");
     Ok(())
 }
 

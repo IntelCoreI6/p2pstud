@@ -39,6 +39,17 @@ impl AnchorVoucher {
         )
     }
 
+    /// Validate that variable string fields contain no `:` delimiter or control characters (AUDIT-60).
+    fn validate_field(name: &str, value: &str) -> Result<()> {
+        if value.is_empty() || value.len() > 256 {
+            bail!("Voucher field '{name}' has invalid length");
+        }
+        if value.contains(':') || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            bail!("Voucher field '{name}' contains forbidden delimiter or control character");
+        }
+        Ok(())
+    }
+
     /// Issue and sign a new attestation voucher with the anchor's private Ed25519 key.
     pub fn issue(
         anchor_key: &SecretKey,
@@ -52,6 +63,10 @@ impl AnchorVoucher {
             bail!("Voucher TTL must be between 1 and {MAX_VOUCHER_TTL_SECS} seconds");
         }
         let anchor_node_id = anchor_key.public().to_string();
+        Self::validate_field("network_id", network_id)?;
+        Self::validate_field("anchor_node_id", &anchor_node_id)?;
+        Self::validate_field("subject_node_id", subject_node_id)?;
+        Self::validate_field("voucher_type", voucher_type)?;
         if crate::storage::db::is_matching_node_id(&anchor_node_id, subject_node_id) {
             bail!("Anchor cannot issue a voucher to itself");
         }
@@ -89,8 +104,13 @@ impl AnchorVoucher {
     }
 
     /// Verify trusted anchor allowlist, network binding, non-self issuance, TTL/timestamp bounds,
-    /// and Ed25519 signature of this voucher (AUDIT-21).
+    /// and Ed25519 signature of this voucher (AUDIT-21, AUDIT-60).
     pub fn verify(&self, trusted_anchors: &[String], expected_network_id: &str) -> Result<bool> {
+        Self::validate_field("network_id", &self.network_id)?;
+        Self::validate_field("anchor_node_id", &self.anchor_node_id)?;
+        Self::validate_field("subject_node_id", &self.subject_node_id)?;
+        Self::validate_field("voucher_type", &self.voucher_type)?;
+
         if !trusted_anchors
             .iter()
             .any(|a| crate::storage::db::is_matching_node_id(a, &self.anchor_node_id))

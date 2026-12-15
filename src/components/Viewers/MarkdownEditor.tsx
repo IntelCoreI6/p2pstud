@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { Save, CheckCircle2, Loader2 } from 'lucide-react';
@@ -69,9 +69,16 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   const isPlainText = Boolean(fileName?.toLowerCase().endsWith('.txt'));
 
-  const getHtml = () => {
+  // SECURITY (AUDIT-49): Memoize and cap Markdown preview size to prevent synchronous parsing DoS.
+  const MAX_MARKDOWN_PREVIEW_CHARS = 250_000;
+  const renderedHtml = useMemo(() => {
+    if (isPlainText) return '';
     try {
-      const raw = marked.parse(content, { async: false }) as string;
+      const truncated =
+        content.length > MAX_MARKDOWN_PREVIEW_CHARS
+          ? `${content.slice(0, MAX_MARKDOWN_PREVIEW_CHARS)}\n\n---\n*(Preview truncated for performance — file exceeds 250 KB)*`
+          : content;
+      const raw = marked.parse(truncated, { async: false }) as string;
       return DOMPurify.sanitize(raw, {
         ALLOWED_TAGS: [
           'b', 'i', 'em', 'strong', 'a', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
@@ -86,11 +93,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     } catch {
       return '<p>Error rendering markdown</p>';
     }
-  };
+  }, [content, isPlainText]);
 
-  // AUDIT-14: Intercept link clicks in preview so peer-shared markdown cannot navigate
-  // the main WebView window to external URLs (preventing IP leaks and phishing).
-  const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+  // AUDIT-14 & AUDIT-49: Intercept left-click, middle-click (auxclick), and context-menu
+  // on preview links so peer-shared markdown cannot navigate the WebView off-origin.
+  const handlePreviewLinkEvent = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('a')) {
       e.preventDefault();
@@ -146,7 +153,9 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         {/* Live Preview Area */}
         <div
           className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none"
-          onClick={handlePreviewClick}
+          onClick={handlePreviewLinkEvent}
+          onAuxClick={handlePreviewLinkEvent}
+          onContextMenu={handlePreviewLinkEvent}
         >
           {isPlainText ? (
             <pre className="whitespace-pre-wrap break-words font-mono text-sm text-gray-900 leading-relaxed bg-transparent p-0 m-0">
@@ -154,7 +163,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             </pre>
           ) : (
             <div
-              dangerouslySetInnerHTML={{ __html: getHtml() }}
+              dangerouslySetInnerHTML={{ __html: renderedHtml }}
               className="text-gray-900 leading-normal"
             />
           )}

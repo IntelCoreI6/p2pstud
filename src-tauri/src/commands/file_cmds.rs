@@ -162,12 +162,20 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
 
                 if let Some(f) = found_path {
                     is_cached = true;
-                    // Auto-heal / re-index into store asynchronously
+                    // Auto-heal / re-index into store asynchronously (AUDIT-35: verify BLAKE3 hash first)
                     if let Some(store) = maybe_store {
                         let s = store.clone();
+                        let expected_hash = blob.hash.parse::<iroh_blobs::Hash>().ok();
                         tokio::spawn(async move {
                             if let Ok(bytes) = tokio::fs::read(&f).await {
-                                let _ = s.blobs().add_bytes(bytes).await;
+                                if let Some(exp) = expected_hash {
+                                    if iroh_blobs::Hash::new(&bytes) == exp {
+                                        let _ = s.blobs().add_bytes(bytes).await;
+                                    } else {
+                                        tracing::warn!(path = %f.display(), "Purging corrupted disk blob failing BLAKE3 check during auto-heal");
+                                        let _ = tokio::fs::remove_file(&f).await;
+                                    }
+                                }
                             }
                         });
                     }
@@ -649,11 +657,8 @@ pub async fn upload_file_bytes(
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
 
-    // Privacy guard: strip EXIF/GPS/text metadata from uploaded images before hashing & sharing
-    let data = crate::storage::metadata_stripper::strip_metadata_if_image(
-        std::path::Path::new(&clean_name),
-        &data,
-    );
+    // Privacy guard (AUDIT-36): strictly strip EXIF/GPS/text metadata (fail closed on malformed images)
+    let data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
 
     let size_bytes = data.len() as u64;
     let import_id = format!(
@@ -1087,13 +1092,17 @@ pub async fn export_file(
         }
         requested
     } else {
+        // SECURITY (AUDIT-33): Sanitize relative dest_path via sanitize_virtual_path before safe_join_new
+        // to reject Windows ADS (::$DATA), trailing dots/spaces, DOS device names, and Bidi overrides.
+        let clean_rel = crate::storage::path_utils::sanitize_virtual_path(dest_path)
+            .map_err(|e| format!("Invalid relative destination path: {e}"))?;
         let downloads = app
             .path()
             .download_dir()
             .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?;
         std::fs::create_dir_all(&downloads)
             .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
-        crate::storage::path_utils::safe_join_new(&downloads, dest_path)
+        crate::storage::path_utils::safe_join_new(&downloads, &clean_rel)
             .map_err(|e| format!("Invalid relative destination path: {e}"))?
     };
 
@@ -1109,11 +1118,15 @@ pub async fn export_file(
         return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
     }
 
-    let safe_data = crate::storage::metadata_stripper::strip_metadata_if_image(&target, &data);
+    let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
     std::fs::write(&target, safe_data)
         .map_err(|e| format!("failed to write destination file '{}': {e}", target.display()))?;
 
-    let _ = attach_windows_zone_identifier(&target);
+    // SECURITY (AUDIT-33): Fail closed on Windows if Mark-of-the-Web cannot be attached.
+    if let Err(e) = attach_windows_zone_identifier(&target) {
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("Security restriction: {e}. Exported file removed."));
+    }
 
     Ok(())
 }
@@ -1145,22 +1158,31 @@ async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec
     };
     let disk_file = blob_dir.join("data").join(format!("{hash_hex}.data"));
     let fallback_disk_file = blob_dir.join(format!("{hash_hex}.data"));
-    let disk_bytes = if disk_file.exists() {
-        tokio::fs::read(&disk_file).await.ok()
+    let found_path = if disk_file.exists() {
+        Some(disk_file)
     } else if fallback_disk_file.exists() {
-        tokio::fs::read(&fallback_disk_file).await.ok()
+        Some(fallback_disk_file)
     } else {
         None
     };
 
-    if let Some(bytes) = disk_bytes {
-        // Auto-heal / re-index into store
-        let engine_guard = state.engine.read().await;
-        if let Some(engine) = engine_guard.as_ref() {
-            let _ = engine.store.blobs().add_bytes(bytes::Bytes::copy_from_slice(&bytes)).await;
+    if let Some(path) = found_path {
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            // SECURITY (AUDIT-35): Always verify BLAKE3 integrity on disk fallback before
+            // trusting, returning, or re-indexing bytes.
+            if iroh_blobs::Hash::new(&bytes) != hash {
+                tracing::warn!(hash = %hash_hex, path = %path.display(), "Corrupted/tampered disk blob failed BLAKE3 check; purging");
+                let _ = tokio::fs::remove_file(&path).await;
+                return None;
+            }
+            // Auto-heal / re-index into store
+            let engine_guard = state.engine.read().await;
+            if let Some(engine) = engine_guard.as_ref() {
+                let _ = engine.store.blobs().add_bytes(bytes::Bytes::copy_from_slice(&bytes)).await;
+            }
+            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_hex);
+            return Some(bytes);
         }
-        let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_hex);
-        return Some(bytes);
     }
 
     None
@@ -1388,10 +1410,13 @@ pub async fn download_file_to_downloads(
         return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
     }
 
-    let safe_data = crate::storage::metadata_stripper::strip_metadata_if_image(&target, &data);
+    let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
     std::fs::write(&target, safe_data)
         .map_err(|e| format!("Failed to save '{}': {e}", target.display()))?;
-    let _ = attach_windows_zone_identifier(&target);
+    if let Err(e) = attach_windows_zone_identifier(&target) {
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("Security restriction: {e}. Downloaded file removed."));
+    }
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -1478,18 +1503,45 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
         return true;
     }
 
-    // Positive magic-byte verification for common structured formats
+    // Positive magic-byte verification for common structured formats (AUDIT-08, AUDIT-52)
     match lower.as_str() {
         "pdf" => {
             let head = &data[..data.len().min(1024)];
             !head.windows(5).any(|w| w == b"%PDF-")
         }
-        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => {
-            data.len() < 4 || &data[0..4] != b"PK\x03\x04"
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" => {
+            if data.len() < 4 || &data[0..4] != b"PK\x03\x04" {
+                return true;
+            }
+            // SECURITY (AUDIT-52): Inspect ZIP entries of OOXML/ODF docs for embedded VBA/Basic macros
+            // or malformed archives; fail closed if macros are present.
+            let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
+                return true;
+            };
+            let entry_count = archive.len().min(4096);
+            for idx in 0..entry_count {
+                if let Ok(entry) = archive.by_index(idx) {
+                    if let Ok(raw_name) = entry.name() {
+                        let ename = raw_name.to_ascii_lowercase().replace('\\', "/");
+                        if ename.contains("vbaproject.bin")
+                            || ename.starts_with("basic/")
+                            || ename.contains("/basic/")
+                            || ename.starts_with("scripts/")
+                            || ename.contains("/macros/")
+                            || ename.ends_with(".vba")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
+        "epub" => data.len() < 4 || &data[0..4] != b"PK\x03\x04",
         "png" => data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n",
         "jpg" | "jpeg" => data.len() < 3 || &data[0..3] != b"\xFF\xD8\xFF",
         "gif" => data.len() < 6 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a"),
+        "webp" => data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP",
         _ => false,
     }
 }
@@ -1498,7 +1550,7 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
 #[tauri::command]
 pub async fn open_file_with_default_app(
     hash: String,
-    file_name: Option<String>,
+    _file_name: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
@@ -1509,26 +1561,28 @@ pub async fn open_file_with_default_app(
         return Err("Security restriction: Opening this file is blocked because it is on your local blocklist.".to_string());
     }
 
+    // SECURITY (AUDIT-08, AUDIT-52): Require authoritative catalog DB filename (never fall back to IPC `file_name`).
+    let db_name = crate::storage::blob_tracker::get_blob(&state.db, &hash)
+        .ok()
+        .flatten()
+        .and_then(|rec| rec.name)
+        .ok_or_else(|| "Security restriction: File metadata not found in catalog database.".to_string())?;
+
     let data = load_or_fetch_blob_bytes(&state, &hash).await?;
 
+    // Namespace preview path by hash prefix to prevent basename collisions (AUDIT-52).
+    let hash_prefix = &hash[..hash.len().min(12)];
     let preview_dir = app
         .path()
         .app_cache_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
-        .join("preview");
+        .join("preview")
+        .join(hash_prefix);
     std::fs::create_dir_all(&preview_dir)
         .map_err(|e| format!("Failed to create preview cache: {e}"))?;
 
-    // SECURITY (AUDIT-08): Derive the filename from the authoritative catalog DB record rather than
-    // trusting an arbitrary IPC-supplied filename from the WebView.
-    let db_name = crate::storage::blob_tracker::get_blob(&state.db, &hash)
-        .ok()
-        .flatten()
-        .and_then(|rec| rec.name);
-    let effective_name = db_name.as_deref().or(file_name.as_deref());
-
-    let fallback = format!("{}-{}", &hash[..hash.len().min(8)], "file");
-    let name = safe_file_name(effective_name.unwrap_or(&fallback), &fallback);
+    let fallback = format!("{hash_prefix}-file");
+    let name = safe_file_name(&db_name, &fallback);
     let target = preview_dir.join(&name);
 
     // SECURITY (AUDIT-08): Strict allowlist of safe document/media extensions only.
@@ -1555,9 +1609,9 @@ pub async fn open_file_with_default_app(
 
     #[cfg(target_os = "windows")]
     let mut opener = {
-        // Use rundll32 FileProtocolHandler to invoke default shell association without running cmd.exe interpreter
-        let mut cmd = std::process::Command::new("rundll32.exe");
-        cmd.args(["url.dll,FileProtocolHandler", &target_str]);
+        // SECURITY (AUDIT-52): Use explorer.exe with canonical local file path instead of rundll32.exe LOLBin.
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg(&target_str);
         cmd
     };
     #[cfg(target_os = "macos")]
@@ -1801,6 +1855,12 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
                 continue;
             }
         };
+
+        // SECURITY (AUDIT-53): Reject symlink entries inside ZIP archives
+        if file.is_symlink() {
+            summary.errors.push(format!("Skipped symlink entry '{entry_name}' in ZIP archive"));
+            continue;
+        }
 
         if file.is_dir() {
             let enclosed = entry_name.trim_end_matches('/');

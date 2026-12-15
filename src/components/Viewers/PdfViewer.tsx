@@ -76,9 +76,27 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
       const context = canvas.getContext('2d');
       if (!context) return;
 
-      const viewport = page.getViewport({ scale });
-      canvas.height = viewport.height;
-      canvas.width = viewport.width;
+      // SECURITY (AUDIT-49): Clamp PDF canvas dimensions and total pixel area so a crafted
+      // PDF with an enormous /MediaBox cannot trigger multi-GB canvas OOM crashes.
+      const MAX_CANVAS_DIM = 4096;
+      const MAX_CANVAS_AREA = 16_000_000;
+      const baseViewport = page.getViewport({ scale });
+      let effectiveScale = scale;
+      if (baseViewport.width > MAX_CANVAS_DIM || baseViewport.height > MAX_CANVAS_DIM) {
+        const dimFactor = Math.min(
+          MAX_CANVAS_DIM / Math.max(baseViewport.width, 1),
+          MAX_CANVAS_DIM / Math.max(baseViewport.height, 1),
+        );
+        effectiveScale *= dimFactor;
+      }
+      let viewport = page.getViewport({ scale: effectiveScale });
+      const area = viewport.width * viewport.height;
+      if (area > MAX_CANVAS_AREA) {
+        effectiveScale *= Math.sqrt(MAX_CANVAS_AREA / area);
+        viewport = page.getViewport({ scale: effectiveScale });
+      }
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      canvas.width = Math.max(1, Math.floor(viewport.width));
 
       const renderContext = {
         canvasContext: context,

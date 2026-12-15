@@ -136,17 +136,10 @@ When two nodes connect over QUIC (ALPN `/p2pstud/sync/1/groept`):
    - Generates random 6-digit numeric OTP with 10-minute sliding TTL stored in an **in-memory thread-safe map** (`Arc<RwLock<HashMap<EmailHash, OtpEntry>>>`) with background GC pruning. RAM consumption is `< 100 KB`.
    - Transmits email via outbound relay:
      - **Permanent Zero-Domain Relay:** Authenticated Gmail SMTP (`smtp.gmail.com:587` with TLS using a Google App Password) via the Rust `lettre` crate embedded in `anchor`. Outbound emails carry authentic Google DKIM (`d=gmail.com`) and SPF signatures, passing Microsoft 365 Defender filters and arriving in the student's KU Leuven Outlook inbox without junking.
-3. **Ticket Issuance:**
+3. **Ticket Issuance (Authenticated Iroh QUIC / TLS 1.3 — AUDIT-54):**
    - Student enters the code in `p2pstud`.
-   - App calls `POST http://<vps_ip>:8080/api/auth/verify-otp` (embedded `axum` endpoint in `anchor.rs`) with:
-     ```json
-     {
-       "email": "r0123456@student.kuleuven.be",
-       "otp": "492817",
-       "node_id": "8b9a1c...ed25519_node_id..."
-     }
-     ```
-   - Server validates code, constructs the ticket, signs it with its Ed25519 authority key, and returns it to the app.
+   - **Never** submit OTPs over plaintext HTTP (`http://<vps_ip>:8080`). Instead, the app connects to the Anchor Authority over an authenticated **Iroh QUIC (TLS 1.3)** stream (ALPN `/p2pstud/auth/1`) where the transport layer cryptographically proves possession of `node_id` (`connection.remote_id()`).
+   - Server enforces a strict attempt lockout (max 5 failed OTP attempts per email/node before invalidating the OTP), validates the code in constant time, constructs the ticket bound to `connection.remote_id()`, signs it with its Ed25519 authority key, and returns it over the encrypted QUIC stream.
 
 ---
 
@@ -166,10 +159,10 @@ When two nodes connect over QUIC (ALPN `/p2pstud/sync/1/groept`):
 
 ## 7. Revocation & Emergency Key Rotation
 
-- **CRL Broadcast:**
-  - The Anchor node maintains a Certificate Revocation List (CRL) of blacklisted `email_hash` or `node_id` entries.
-  - During the routine 5-second swarm sync, the CRL is synced to all connected peers.
-  - If a student is expelled or compromises network integrity, their hash is placed on the CRL, preventing them from exchanging catalog entries.
+- **Signed CRL Broadcast (AUDIT-54):**
+  - The Anchor node maintains a monotonically versioned Certificate Revocation List (CRL) of blacklisted `email_hash` or `node_id` entries, **cryptographically signed by the Authority Ed25519 key** (`version`, `issued_at`, `revoked_entries`, `signature_hex`).
+  - Peers verify the Authority signature and reject rollback to lower CRL `version` numbers before applying any revocation.
+  - During routine swarm sync, the signed CRL is synced to all connected peers.
 - **Authority Key Rotation:**
   - The client binary embeds the current Authority Public Key and an emergency fallback secondary key.
   - If the primary authority key is ever compromised, the Anchor node signs a revocation announcement using the secondary key to deprecate the old tickets.

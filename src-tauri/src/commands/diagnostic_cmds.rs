@@ -128,26 +128,18 @@ pub async fn run_connection_doctor(
     results.push(direct_res);
 
     // 3. Relay over TCP port 443 (critical: this is the guaranteed sync path).
+    // SECURITY (AUDIT-62): Do not mask blocked TCP 443 with a DNS-only lookup fallback.
     let relay_url = crate::p2p::relay::EU_RELAY_URL;
     let relay_tcp_ok = {
         let addr_str = "euc1-1.relay.n0.iroh.link:443";
-        match tokio::time::timeout(
-            Duration::from_millis(2500),
-            tokio::net::TcpStream::connect(addr_str),
-        )
-        .await
-        {
-            Ok(Ok(_stream)) => true,
-            _ => match tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio::net::lookup_host(addr_str),
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(2500),
+                tokio::net::TcpStream::connect(addr_str),
             )
-            .await
-            {
-                Ok(Ok(mut addrs)) => addrs.next().is_some(),
-                _ => false,
-            },
-        }
+            .await,
+            Ok(Ok(_stream))
+        )
     };
 
     let relay_detail = if relay_tcp_ok {

@@ -420,9 +420,12 @@ pub async fn verify_candidate_remote_seeds(
 
     let candidate_peers: Vec<String> = {
         let conn = db.lock();
+        // SECURITY (AUDIT-46): Cap candidate remote seeds to prevent unbounded QUIC dial storms.
         let mut stmt = match conn.prepare(
             "SELECT DISTINCT s.peer_node_id FROM file_seeds s
-             WHERE s.last_seen_at > ?1 AND s.peer_node_id != ?2",
+             WHERE s.last_seen_at > ?1 AND s.peer_node_id != ?2
+             ORDER BY s.last_seen_at DESC
+             LIMIT 64",
         ) {
             Ok(s) => s,
             Err(_) => return,
@@ -440,11 +443,16 @@ pub async fn verify_candidate_remote_seeds(
         return;
     }
 
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut set = tokio::task::JoinSet::new();
     for peer_id_str in candidate_peers {
         let ep = endpoint.clone();
         let db_clone = db.clone();
+        let sem_clone = sem.clone();
         set.spawn(async move {
+            let Ok(_permit) = sem_clone.acquire_owned().await else {
+                return;
+            };
             verify_single_peer_online(&ep, &db_clone, &peer_id_str).await;
         });
     }
@@ -497,6 +505,7 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
     let st1 = store.clone();
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(6))
             .build()
             .unwrap_or_default();

@@ -20,8 +20,17 @@ services:
     container_name: p2pstud-anchor
     restart: unless-stopped
 
-    # host networking gives best QUIC/UDP performance and avoids double NAT.
-    network_mode: host
+    # SECURITY (AUDIT-40): Least-privilege container hardening (no host network, non-root,
+    # dropped capabilities, read-only rootfs, bounded memory & PIDs).
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    mem_limit: 512m
+    pids_limit: 256
 
     volumes:
       - p2pstud_data:/var/lib/p2pstud

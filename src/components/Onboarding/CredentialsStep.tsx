@@ -9,6 +9,7 @@ interface CredentialsStepProps {
 
 export function CredentialsStep({ initialValue = '', onComplete, onBack }: CredentialsStepProps) {
   const [passphrase, setPassphrase] = useState(initialValue);
+  const [showPassphrase, setShowPassphrase] = useState(false);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -31,14 +32,23 @@ export function CredentialsStep({ initialValue = '', onComplete, onBack }: Crede
         <label className="block text-xs font-medium text-slate-300">
           Passphrase / Network Secret
         </label>
-        <input
-          type="text"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          placeholder="e.g. compsci-2026-fall (leave blank for public swarm)"
-          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500 transition"
-          autoFocus
-        />
+        <div className="relative">
+          <input
+            type={showPassphrase ? 'text' : 'password'}
+            value={passphrase}
+            onChange={(e) => setPassphrase(e.target.value)}
+            placeholder="e.g. compsci-2026-fall (leave blank for public swarm)"
+            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 pr-14 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500 transition"
+            autoFocus
+          />
+          <button
+            type="button"
+            onClick={() => setShowPassphrase((v) => !v)}
+            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 hover:text-slate-200"
+          >
+            {showPassphrase ? 'Hide' : 'Show'}
+          </button>
+        </div>
         <div className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-2.5 flex items-start gap-2 text-xs text-slate-400">
           <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
           <span>

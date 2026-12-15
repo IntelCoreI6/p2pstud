@@ -1,7 +1,7 @@
 {
   "name": "p2pstud",
   "private": true,
-  "version": "0.1.61",
+  "version": "0.1.62",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -16,8 +16,6 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
-    "@tauri-apps/plugin-autostart": "^2.7.0",
-    "@tauri-apps/plugin-dialog": "^2",
     "@types/dompurify": "^3.0.5",
     "dompurify": "^3.5.1",
     "lucide-react": "^1.66.0",

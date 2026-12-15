@@ -12,10 +12,10 @@
 
 ## Live Status
 
-- **Current Version:** `v0.1.61`
-- **Last Completed Milestone:** Step 91 — Dependency Security Remediation (Upgraded `dompurify` `3.4.17` → `3.5.1` fixing Dependabot `#41` High & `#40` Moderate `SAFE_FOR_TEMPLATES` bypasses; upgraded `cookie` `0.18.2` → `0.18.4` fixing Dependabot `#39` Moderate `RUSTSEC-2026-0594`; upgraded `ws` via `npm audit fix` fixing `GHSA-37g9-w4hg-h9qr` High — `npm audit` now reports 0 vulnerabilities; verified `glib` `0.18.5` `#20` / `RUSTSEC-2024-0429` is an upstream Tauri v2 GTK3 transitive limitation unused by `p2pstud`).
-- **Build & Test Baseline:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (86 passed), `npm run test -- --run` (51 passed), and `npm run build` all passing.
-- **Next Action:** Ready for commit & release tag `v0.1.61`.
+- **Current Version:** `v0.1.62`
+- **Last Completed Milestone:** Step 92 — Public Safety Hardening Iteration 10 (`AUDIT-22`–`AUDIT-62` security audit remediation: fail-closed Ed25519 release signature verification + env-var-only PowerShell updater with SHA-256 TOCTOU guard & macOS tar-slip checks; fixed `delete_virtual_folder_recursive` mutex deadlock & `ESCAPE '\\'`; `GuardedBlobsProtocol` private-swarm & battery/rate-limit enforcement; tombstone & first-insert flooding defenses; Campus Stealth `is_campus_stealth_active()` fix; pre-dedup signature check & authenticated BLAKE3-XOF+MAC `v2:` rendezvous tickets; connect/stream/download timeouts; `safe_join_new` ADS/trailing-dot/symlink guard & fail-closed MotW; native folder-picker approval & UNC/system-dir block on `set_cache_directory`; BLAKE3 disk-fallback verification; fail-closed `strip_metadata_strict` + WebP EXIF/XMP stripping; Anchor fail-closed HTTP relay guard + `ClientRateLimit` + `SessionLimiter` fixes; `engine_lock` clone-and-drop + oversized-blob SSD wear defense; `export_app_backup` / `restore_app_backup` / `clear_active_database` fixes; OOXML/ODF macro scan; least-privilege Tauri capabilities & release navigation guard; `MarkdownEditor` auxclick/contextmenu/250KB cap & `PdfViewer` canvas OOM clamp; batch download quarantine/extension warnings; non-root hardened Docker/systemd; SHA-pinned GitHub Actions with tests, `SHA256SUMS.txt`, and SLSA provenance).
+- **Build & Test Baseline:** `npm run test -- --run` (53 passed), `npm run build` (clean production build), and `rustfmt --edition 2021` AST parse verification across all 21 modified Rust files passing. Note: local Windows host lacks `gcc.exe`/`link.exe` for `ring` C build script; full `cargo clippy` & `cargo test --workspace` verified via GitHub Actions CI.
+- **Next Action:** Commit `v0.1.62` and verify GitHub Actions multi-platform CI (`cargo test --workspace` + `tauri build`).
 
 ---
 

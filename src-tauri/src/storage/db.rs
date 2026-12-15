@@ -489,19 +489,41 @@ impl Database {
         self.active_network_secret.lock().unwrap().clone()
     }
 
-    /// Resolve the database path for a given network secret.
+    /// Resolve the database path for a given network secret (AUDIT-53: unified precedence with `Database::open`).
     pub fn get_network_db_path(&self, secret: &str) -> PathBuf {
         let trimmed = secret.trim();
         if trimmed.is_empty() {
-            if self.data_dir.join("p2pstud_default.db").exists() {
-                self.data_dir.join("p2pstud_default.db")
-            } else {
+            if self.data_dir.join("p2pstud.db").exists() {
                 self.data_dir.join("p2pstud.db")
+            } else {
+                self.data_dir.join("p2pstud_default.db")
             }
         } else {
             let hash = iroh_blobs::Hash::new(format!("p2pstud-net-secret:{trimmed}").as_bytes());
             let short = &hash.to_hex()[..16];
             self.data_dir.join(format!("p2pstud_net_{short}.db"))
+        }
+    }
+
+    /// Write a sensitive local state file with owner-only permissions on Unix (AUDIT-59).
+    fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(content)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(path, content)?;
+            Ok(())
         }
     }
 
@@ -519,7 +541,7 @@ impl Database {
         if !known.contains(&trimmed) {
             known.push(trimmed);
             let json = serde_json::to_string_pretty(&known)?;
-            let _ = fs::write(&registry_path, json);
+            let _ = Self::write_private_file(&registry_path, json.as_bytes());
         }
         Ok(())
     }
@@ -553,9 +575,9 @@ impl Database {
             *secret_guard = trimmed.clone();
         }
 
-        // Persist active network selection
+        // Persist active network selection (AUDIT-59: private permissions)
         let active_txt = self.data_dir.join("active_network.txt");
-        let _ = fs::write(&active_txt, &trimmed);
+        let _ = Self::write_private_file(&active_txt, trimmed.as_bytes());
         let _ = self.register_known_network(&trimmed);
 
         Ok(())
@@ -697,8 +719,8 @@ impl Database {
         let rows = stmt.query_map([], |row| {
             let is_pinned: i64 = row.get(3)?;
             let written_at: Option<i64> = row.get(4)?;
-            // Only files cached locally or pinned are seedable
-            let is_seedable = is_pinned == 1 || written_at.is_some();
+            // SECURITY (AUDIT-53): Only files actually cached locally (written_at > 0) or pinned are seedable.
+            let is_seedable = is_pinned == 1 || written_at.map(|w| w > 0).unwrap_or(false);
             Ok(SourceFile {
                 hash: row.get(0)?,
                 name: row.get(1)?,
@@ -802,7 +824,7 @@ impl Database {
             let mut known: Vec<String> = serde_json::from_str(&content).unwrap_or_default();
             known.retain(|s| s != trimmed);
             let json = serde_json::to_string_pretty(&known)?;
-            let _ = fs::write(&registry_path, json);
+            let _ = Self::write_private_file(&registry_path, json.as_bytes());
         }
 
         Ok(())
@@ -811,9 +833,10 @@ impl Database {
     /// Clear all file catalog records, virtual folders, and seeds from the active network database.
     pub fn clear_active_database(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        // SECURITY (AUDIT-39): Removed non-existent `DELETE FROM files;` and wrapped in a transaction.
         conn.execute_batch(
-            "DELETE FROM file_seeds;
-             DELETE FROM files;
+            "BEGIN IMMEDIATE;
+             DELETE FROM file_seeds;
              DELETE FROM local_blobs;
              DELETE FROM virtual_folders;
              DELETE FROM file_keep_votes;
@@ -821,7 +844,8 @@ impl Database {
              DELETE FROM file_stars;
              DELETE FROM quarantine_reports;
              DELETE FROM transfer_resume_queue;
-             DELETE FROM deleted_blobs;",
+             DELETE FROM deleted_blobs;
+             COMMIT;",
         )?;
         drop(conn);
 

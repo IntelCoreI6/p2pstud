@@ -6,20 +6,7 @@
     "main"
   ],
   "permissions": [
-    "core:default",
-    "core:event:default",
     "core:event:allow-listen",
-    "core:event:allow-unlisten",
-    "core:event:allow-emit",
-    "core:event:allow-emit-to",
-    "core:app:default",
-    "core:path:default",
-    "core:window:default",
-    "core:webview:default",
-    "core:image:default",
-    "core:resources:default",
-    "core:menu:default",
-    "core:tray:default",
-    "autostart:default"
+    "core:event:allow-unlisten"
   ]
 }

@@ -61,7 +61,7 @@ impl BandwidthTracker {
     /// Calculate instantaneous (upload_bytes_per_sec, download_bytes_per_sec)
     /// using a sliding window.
     pub fn get_rates(&self) -> (u64, u64) {
-        let mut tick_guard = self.last_tick.lock().unwrap();
+        let mut tick_guard = self.last_tick.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let elapsed = now.duration_since(tick_guard.0).as_secs_f64();
 
@@ -75,7 +75,7 @@ impl BandwidthTracker {
             let up_bps = (diff_up as f64 / elapsed).round() as u64;
             let down_bps = (diff_down as f64 / elapsed).round() as u64;
 
-            let mut cached_guard = self.cached_rates.lock().unwrap();
+            let mut cached_guard = self.cached_rates.lock().unwrap_or_else(|e| e.into_inner());
             let final_up = if up_bps > 0 {
                 up_bps
             } else {
@@ -91,7 +91,7 @@ impl BandwidthTracker {
             *tick_guard = (now, total_up, total_down);
             (final_up, final_down)
         } else {
-            *self.cached_rates.lock().unwrap()
+            *self.cached_rates.lock().unwrap_or_else(|e| e.into_inner())
         }
     }
 }

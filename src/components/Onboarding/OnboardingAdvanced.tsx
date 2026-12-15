@@ -25,7 +25,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
   const [warnMetered, setWarnMetered] = useState<boolean>(true);
   const [bandwidthCap, setBandwidthCap] = useState<string>('512kb');
   const [pauseOnBattery, setPauseOnBattery] = useState<boolean>(true);
-  const [relayUrl, setRelayUrl] = useState<string>('https://use1-1.relay.iroh.network/');
+  const [relayUrl, setRelayUrl] = useState<string>('https://euc1-1.relay.n0.iroh.link/');
 
   const handleFinish = () => {
     const quotaBytes = fullMirror ? 0 : quotaGb * 1024 * 1024 * 1024;

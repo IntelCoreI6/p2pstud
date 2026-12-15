@@ -3,17 +3,18 @@
 
 use std::path::Path;
 
-/// Detect if `data` starts with JPEG (`FF D8`) or PNG (`89 50 4E 47 0D 0A 1A 0A`) magic bytes.
+/// Detect if `data` starts with JPEG (`FF D8`), PNG (`89 50 4E 47 0D 0A 1A 0A`), or WebP (`RIFF....WEBP`) magic bytes.
 pub fn is_strippable_image_magic(data: &[u8]) -> bool {
     let is_jpeg = data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8;
     let is_png = data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n";
-    is_jpeg || is_png
+    let is_webp = data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP";
+    is_jpeg || is_png || is_webp
 }
 
-/// Strictly strip privacy-sensitive metadata from JPEG and PNG payloads, dispatched by magic bytes
-/// rather than file extension (AUDIT-17).
-/// Returns `Err` if the payload has JPEG/PNG magic bytes but is malformed or truncated, preventing
-/// silent fail-open metadata leaks. Non-JPEG/PNG payloads are returned unchanged.
+/// Strictly strip privacy-sensitive metadata from JPEG, PNG, and WebP payloads, dispatched by magic bytes
+/// rather than file extension (AUDIT-17, AUDIT-58).
+/// Returns `Err` if the payload has JPEG/PNG/WebP magic bytes but is malformed or truncated, preventing
+/// silent fail-open metadata leaks. Other payloads are returned unchanged.
 pub fn strip_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         strip_jpeg_metadata(data)
@@ -21,19 +22,24 @@ pub fn strip_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
     } else if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
         strip_png_metadata(data)
             .ok_or_else(|| "Malformed or truncated PNG image could not be safely stripped of metadata".to_string())
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        strip_webp_metadata(data)
+            .ok_or_else(|| "Malformed or truncated WebP image could not be safely stripped of EXIF/XMP metadata".to_string())
     } else {
         Ok(data.to_vec())
     }
 }
 
 /// Strip privacy-sensitive metadata (GPS, camera serial, author, software, timestamps)
-/// from JPEG and PNG payloads while preserving pixel data losslessly.
-/// Dispatches by magic bytes first (AUDIT-17) so renamed images are still stripped.
+/// from JPEG, PNG, and WebP payloads while preserving pixel data losslessly.
+/// Dispatches by magic bytes first (AUDIT-17, AUDIT-58) so renamed images are still stripped.
 pub fn strip_metadata_if_image(_file_name_or_path: &Path, data: &[u8]) -> Vec<u8> {
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         strip_jpeg_metadata(data).unwrap_or_else(|| data.to_vec())
     } else if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
         strip_png_metadata(data).unwrap_or_else(|| data.to_vec())
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        strip_webp_metadata(data).unwrap_or_else(|| data.to_vec())
     } else {
         data.to_vec()
     }
@@ -196,6 +202,56 @@ pub fn strip_png_metadata(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Strip `EXIF` and `XMP ` RIFF chunks from a WebP container and clear VP8X EXIF/XMP flags (AUDIT-58).
+/// Returns `None` if the WebP container is malformed or truncated.
+pub fn strip_webp_metadata(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let total_expected = riff_size.checked_add(8)?;
+    if total_expected > data.len() || total_expected < 12 {
+        return None;
+    }
+
+    let mut body = Vec::with_capacity(total_expected - 8);
+    body.extend_from_slice(b"WEBP");
+    let mut i = 12usize;
+
+    while i < total_expected {
+        if i + 8 > total_expected {
+            return None;
+        }
+        let fourcc = &data[i..i + 4];
+        let chunk_len = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]) as usize;
+        let padded_len = chunk_len.checked_add(chunk_len & 1)?;
+        let chunk_end = i.checked_add(8)?.checked_add(padded_len)?;
+        if chunk_end > total_expected {
+            return None;
+        }
+
+        if fourcc == b"EXIF" || fourcc == b"XMP " {
+            i = chunk_end;
+            continue;
+        }
+
+        let start_pos = body.len();
+        body.extend_from_slice(&data[i..chunk_end]);
+        // Clear VP8X EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) flags if present
+        if fourcc == b"VP8X" && chunk_len >= 10 {
+            body[start_pos + 8] &= !(0x08 | 0x04);
+        }
+        i = chunk_end;
+    }
+
+    let new_riff_size = u32::try_from(body.len()).ok()?;
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&new_riff_size.to_le_bytes());
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +344,39 @@ mod tests {
         assert!(!stripped.windows(6).any(|w| w == b"GPS123"));
         assert!(!stripped.windows(8).any(|w| w == b"TRAILING"));
         assert!(stripped.ends_with(&[0xCC, 0xDD, 0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn audit_58_strip_webp_exif_and_xmp_chunks() {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        // VP8X chunk (10 bytes, EXIF=0x08 + XMP=0x04 flags set)
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // EXIF chunk (must be stripped)
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&8u32.to_le_bytes());
+        body.extend_from_slice(b"GPSDATA!");
+        // XMP  chunk (must be stripped)
+        body.extend_from_slice(b"XMP ");
+        body.extend_from_slice(&8u32.to_le_bytes());
+        body.extend_from_slice(b"XMPDATA!");
+        // VP8  pixel chunk (must be kept)
+        body.extend_from_slice(b"VP8 ");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(b"PIXL");
+
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&body);
+
+        let stripped = strip_metadata_strict(&webp).expect("valid webp");
+        assert!(stripped.windows(4).any(|w| w == b"PIXL"));
+        assert!(!stripped.windows(8).any(|w| w == b"GPSDATA!"));
+        assert!(!stripped.windows(8).any(|w| w == b"XMPDATA!"));
+        // VP8X EXIF/XMP flags cleared
+        assert_eq!(stripped[20] & 0x0C, 0);
     }
 }

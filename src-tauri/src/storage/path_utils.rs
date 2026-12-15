@@ -51,11 +51,28 @@ pub fn safe_join(base: &Path, user_input: &str) -> Result<PathBuf> {
 }
 
 /// Like `safe_join`, but for paths that may not yet exist on disk.
-/// Uses lexical normalization (no symlink resolution) — sufficient for
-/// validating new file names before creation.
+/// Rejects null bytes, Bidi chars, Windows ADS (`:`), trailing dots/spaces,
+/// lexical traversal, and symlink/junction escapes on any existing ancestor (AUDIT-33).
 pub fn safe_join_new(base: &Path, user_input: &str) -> Result<PathBuf> {
     if user_input.contains('\0') {
         bail!("path contains null byte");
+    }
+    if user_input.chars().any(|c| BIDI_CONTROL_CHARS.contains(&c)) {
+        bail!("path contains forbidden bidirectional formatting characters");
+    }
+    if user_input.contains(':') {
+        bail!("path contains forbidden colon / Windows ADS stream separator");
+    }
+
+    // Reject trailing dots/spaces on any path segment (Windows CreateFileW strips them,
+    // which could bypass extension/masquerading checks — AUDIT-33).
+    for segment in user_input.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            bail!("path component '{}' has forbidden trailing dot or space", segment);
+        }
     }
 
     // The canonical base must exist (we only relax requirements for the child).
@@ -74,6 +91,31 @@ pub fn safe_join_new(base: &Path, user_input: &str) -> Result<PathBuf> {
             canonical_base.display()
         );
     }
+
+    // SECURITY (AUDIT-33): Canonicalize the deepest existing ancestor to defeat
+    // symlink and NTFS junction escapes inside `base`.
+    let mut probe = normalized.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => break,
+        }
+    }
+    if probe.exists() {
+        let canonical_ancestor = strip_unc_prefix(
+            probe
+                .canonicalize()
+                .map_err(|e| anyhow::anyhow!("ancestor path cannot be resolved: {e}"))?,
+        );
+        if !canonical_ancestor.starts_with(&canonical_base) {
+            bail!(
+                "symlink/junction escape detected: '{}' resolves outside base '{}'",
+                canonical_ancestor.display(),
+                canonical_base.display()
+            );
+        }
+    }
+
     Ok(normalized)
 }
 
@@ -358,19 +400,39 @@ pub fn cleanup_orphaned_disk_blobs(
     };
 
     // Cross-check all network databases in data_dir so we never purge blobs belonging to another network!
+    // SECURITY (AUDIT-59): Fail closed if any existing other-network DB cannot be opened/queried
+    // so we never risk deleting blobs that belong to an temporarily unreadable network DB.
     if let Ok(entries) = std::fs::read_dir(db.data_dir()) {
         for entry in entries.flatten() {
             let p = entry.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 if name.starts_with("p2pstud") && name.ends_with(".db") {
-                    if let Ok(conn) = rusqlite::Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-                        if let Ok(mut stmt) = conn.prepare("SELECT hash FROM local_blobs") {
-                            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                                for h in rows.flatten() {
-                                    known_hashes.insert(h);
-                                }
-                            }
+                    let conn = match rusqlite::Connection::open_with_flags(
+                        &p,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("Aborting orphan blob pruning: could not open network DB '{}': {e}", name);
+                            return Ok(0);
                         }
+                    };
+                    let mut stmt = match conn.prepare("SELECT hash FROM local_blobs") {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!("Aborting orphan blob pruning: could not query network DB '{}': {e}", name);
+                            return Ok(0);
+                        }
+                    };
+                    let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!("Aborting orphan blob pruning: failed reading hashes from '{}': {e}", name);
+                            return Ok(0);
+                        }
+                    };
+                    for h in rows.flatten() {
+                        known_hashes.insert(h);
                     }
                 }
             }

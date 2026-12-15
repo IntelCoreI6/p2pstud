@@ -35,7 +35,7 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
   const [loadingAutostart, setLoadingAutostart] = useState<boolean>(false);
 
   // Cache Storage Directory
-  const [cacheDir, setCacheDir] = useState<string>('');
+  const [, setCacheDir] = useState<string>('');
   const [customCacheDirInput, setCustomCacheDirInput] = useState<string>('');
   const [savingCacheDir, setSavingCacheDir] = useState<boolean>(false);
   const [cacheDirFeedback, setCacheDirFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
@@ -108,19 +108,43 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
     }
   };
 
-  const handleSaveCacheDir = async (resetToDefault = false) => {
+  const handlePickCacheDir = async () => {
     setSavingCacheDir(true);
     setCacheDirFeedback(null);
     try {
-      const pathToSet = resetToDefault ? '' : customCacheDirInput;
-      const res = await invoke<string>('set_cache_directory', { path: pathToSet });
+      const picked = await invoke<string | null>('pick_cache_directory');
+      if (!picked) {
+        return;
+      }
+      const res = await invoke<string>('set_cache_directory', { path: picked });
       const updatedDir = await invoke<string>('get_cache_directory');
       setCacheDir(updatedDir);
       setCustomCacheDirInput(updatedDir);
       setCacheDirFeedback({
-        msg: resetToDefault
-          ? 'Reset to default location. Restart app to apply.'
-          : `Storage location updated to: ${res}. Restart app to apply.`,
+        msg: `Storage location updated to: ${res}. Restart app to apply.`,
+        isError: false,
+      });
+    } catch (err) {
+      setCacheDirFeedback({ msg: `Failed to update location: ${String(err)}`, isError: true });
+    } finally {
+      setSavingCacheDir(false);
+    }
+  };
+
+  const handleSaveCacheDir = async (resetToDefault = false) => {
+    if (!resetToDefault) {
+      await handlePickCacheDir();
+      return;
+    }
+    setSavingCacheDir(true);
+    setCacheDirFeedback(null);
+    try {
+      await invoke<string>('set_cache_directory', { path: '' });
+      const updatedDir = await invoke<string>('get_cache_directory');
+      setCacheDir(updatedDir);
+      setCustomCacheDirInput(updatedDir);
+      setCacheDirFeedback({
+        msg: 'Reset to default location. Restart app to apply.',
         isError: false,
       });
     } catch (err) {
@@ -375,17 +399,17 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
             <div className="flex gap-2">
               <input
                 type="text"
+                readOnly
                 value={customCacheDirInput}
-                onChange={(e) => setCustomCacheDirInput(e.target.value)}
-                placeholder="e.g. D:\p2pstud-cache"
-                className="flex-1 bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono text-gray-800 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs"
+                placeholder="Select a folder via native picker"
+                className="flex-1 bg-gray-100 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono text-gray-800 placeholder-gray-400 focus:outline-none shadow-2xs"
               />
               <button
-                onClick={() => handleSaveCacheDir(false)}
-                disabled={savingCacheDir || !(customCacheDirInput || '').trim() || (customCacheDirInput || '').trim() === cacheDir}
+                onClick={handlePickCacheDir}
+                disabled={savingCacheDir}
                 className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition cursor-pointer shadow-2xs"
               >
-                {savingCacheDir ? 'Saving...' : 'Save Location'}
+                {savingCacheDir ? 'Saving...' : 'Choose Folder...'}
               </button>
               <button
                 onClick={() => handleSaveCacheDir(true)}

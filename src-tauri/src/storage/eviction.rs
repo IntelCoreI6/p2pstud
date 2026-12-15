@@ -111,18 +111,19 @@ pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Resul
     let blob_dir = db.resolve_blob_dir();
     let disk_bytes = crate::storage::path_utils::calculate_dir_size(&blob_dir);
     let db_bytes = total_unpinned_bytes(db)?;
-    let mut used = disk_bytes.max(db_bytes);
 
-    // If cache usage exceeds high watermark, first prune any orphaned files on disk
-    if used > high_mark {
+    // If total disk usage exceeds high watermark, prune orphaned files on disk first.
+    if disk_bytes > high_mark {
         if let Ok(freed) = crate::storage::path_utils::cleanup_orphaned_disk_blobs(&blob_dir, db) {
             if freed > 0 {
                 tracing::info!(freed, "Cleaned up orphaned blobs from disk during eviction");
-                let updated_disk = crate::storage::path_utils::calculate_dir_size(&blob_dir);
-                used = updated_disk.max(db_bytes);
             }
         }
     }
+
+    // SECURITY (AUDIT-53): Drive unpinned eviction strictly from active-network unpinned DB bytes
+    // so pinned files and other-network blobs in the shared blob directory cannot cause over-eviction.
+    let mut used = db_bytes;
 
     if used <= high_mark {
         return Ok(0);

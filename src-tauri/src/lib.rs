@@ -86,18 +86,29 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        // SECURITY (AUDIT-14): Block WebView navigations to external origins so untrusted
+        // SECURITY (AUDIT-14, AUDIT-47): Block WebView navigations to external origins so untrusted
         // peer content (e.g. markdown links) can never redirect the app window off-origin.
+        // Release builds permit only `tauri:`/`about:` and `tauri.localhost` (no `blob:` or localhost).
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
                 .on_navigation(|_window, url| {
                     let allowed = match url.scheme() {
-                        "tauri" | "about" | "blob" => true,
+                        "tauri" | "about" => true,
                         "http" | "https" => {
                             let host = url.host_str().unwrap_or("");
-                            host == "tauri.localhost"
-                                || host == "localhost"
-                                || host == "127.0.0.1"
+                            if host == "tauri.localhost" {
+                                true
+                            } else {
+                                #[cfg(debug_assertions)]
+                                {
+                                    (host == "localhost" || host == "127.0.0.1")
+                                        && url.port() == Some(5173)
+                                }
+                                #[cfg(not(debug_assertions))]
+                                {
+                                    false
+                                }
+                            }
                         }
                         _ => false,
                     };
@@ -399,6 +410,7 @@ pub fn run() {
             commands::storage_cmds::is_autostart_enabled,
             commands::storage_cmds::set_autostart_enabled,
             commands::storage_cmds::get_cache_directory,
+            commands::storage_cmds::pick_cache_directory,
             commands::storage_cmds::set_cache_directory,
             commands::file_cmds::pin_file,
             commands::file_cmds::unpin_file,

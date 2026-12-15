@@ -41,6 +41,7 @@ struct Args {
     relay_port: u16,
 
     /// Directory containing TLS cert (fullchain.pem) and key (privkey.pem).
+    #[allow(dead_code)]
     #[arg(long, default_value = "/etc/letsencrypt/live/relay.yourcampus.org")]
     cert_dir: PathBuf,
 
@@ -62,6 +63,11 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_relay: bool,
 
+    /// Explicitly opt in to running the embedded relay over cleartext HTTP (local dev only).
+    /// SECURITY (AUDIT-37): Refuses plain HTTP relay in production unless explicitly requested.
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http_relay: bool,
+
     /// Health check mode: prints "OK" and exits 0 if the binary can be exec'd.
     /// Used by Docker HEALTHCHECK.
     #[arg(long, default_value_t = false)]
@@ -70,7 +76,30 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    // Wire docker/.env.example environment variables as fallbacks (AUDIT-61).
+    if args.data_dir == PathBuf::from("/var/lib/p2pstud") {
+        if let Ok(env_dir) = std::env::var("P2PSTUD_DATA_DIR") {
+            if !env_dir.trim().is_empty() {
+                args.data_dir = PathBuf::from(env_dir.trim());
+            }
+        }
+    }
+    if args.workspace_id.is_none() {
+        if let Ok(ws) = std::env::var("P2PSTUD_WORKSPACE_ID") {
+            if !ws.trim().is_empty() {
+                args.workspace_id = Some(ws.trim().to_string());
+            }
+        }
+    }
+    if !args.no_relay {
+        if let Ok(v) = std::env::var("P2PSTUD_NO_RELAY") {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                args.no_relay = true;
+            }
+        }
+    }
 
     if args.health_check {
         println!("OK");
@@ -120,16 +149,17 @@ async fn main() -> Result<()> {
         .accept(iroh_blobs::ALPN, blobs.clone());
     let running_router = router.spawn();
 
-    // Build rate limiter shared state.
-    let shared_aggregate = Arc::new(tokio::sync::Mutex::new(args.max_aggregate_bps as f64));
-    let mut session_limiter = SessionLimiter::new(
+    // Build rate limiter shared state (staged for future per-stream iroh-blobs hooks;
+    // VPS operators should enforce hard egress caps with Linux `tc` / `wondershaper` — AUDIT-37).
+    let shared_aggregate = Arc::new(tokio::sync::Mutex::new((
+        args.max_aggregate_bps as f64,
+        Instant::now(),
+    )));
+    let _session_limiter = SessionLimiter::new(
         args.max_session_bps,
         args.max_aggregate_bps,
-        shared_aggregate.clone(),
+        shared_aggregate,
     );
-    tokio::spawn(async move {
-        session_limiter.consume(1).await;
-    });
 
     // Relay server (optional).
     let _relay_server = if !args.no_relay {
@@ -140,9 +170,10 @@ async fn main() -> Result<()> {
 
     tracing::info!(
         no_relay = args.no_relay,
+        workspace_id = ?args.workspace_id,
         max_session_bps = args.max_session_bps,
         max_agg_bps = args.max_aggregate_bps,
-        "Anchor node running — press Ctrl+C to stop"
+        "Anchor node running — press Ctrl+C to stop (enforce hard VPS blob egress limits via Linux tc/wondershaper)"
     );
 
     // Wait for shutdown signal.
@@ -157,84 +188,105 @@ async fn main() -> Result<()> {
 }
 
 /// Start the embedded iroh-net relay server.
-/// Loads TLS credentials from --cert-dir if available, and binds to --relay-port.
+/// SECURITY (AUDIT-37): Refuses to silently fall back to cleartext HTTP on port 443 when TLS is
+/// expected (use `--no-relay` with the public EU relay or terminate TLS via reverse proxy +
+/// `--allow-insecure-http-relay` on a localhost bind). Applies per-client rate limits via `Limits`.
 async fn start_relay_server(args: &Args) -> Result<Option<iroh_relay::server::Server>> {
-    let addr: SocketAddr = format!("0.0.0.0:{}", args.relay_port).parse()?;
-    tracing::info!(relay_addr = %addr, "Starting embedded relay server");
-
-    let cert_path = args.cert_dir.join("fullchain.pem");
-    let key_path = args.cert_dir.join("privkey.pem");
-
-    if !cert_path.exists() || !key_path.exists() {
-        tracing::warn!(
-            "TLS credentials not found in {}. Embedded relay server will run in plain HTTP/dev mode.",
-            args.cert_dir.display()
+    if !args.allow_insecure_http_relay {
+        anyhow::bail!(
+            "Embedded relay TLS termination requires a reverse proxy (Caddy/nginx) or `--no-relay` \
+             (zero-domain mode using public EU relay). Refusing to start cleartext HTTP relay on \
+             port {} without explicit `--allow-insecure-http-relay`.",
+            args.relay_port
         );
     }
 
+    let addr: SocketAddr = format!("127.0.0.1:{}", args.relay_port).parse()?;
+    tracing::warn!(
+        relay_addr = %addr,
+        "Starting embedded HTTP relay bound to localhost (put TLS reverse proxy in front)"
+    );
+
+    let mut relay_cfg = iroh_relay::server::RelayConfig::new(addr);
+    if let Some(bps) = std::num::NonZeroU32::new(args.max_session_bps) {
+        let mut rl = iroh_relay::server::ClientRateLimit::new(bps);
+        rl.max_burst_bytes = std::num::NonZeroU32::new(args.max_session_bps.saturating_mul(2));
+        relay_cfg.limits.client_rx = Some(rl);
+    }
+
     let mut config = iroh_relay::server::ServerConfig::default();
-    config.relay = Some(iroh_relay::server::RelayConfig::new(addr));
+    config.relay = Some(relay_cfg);
 
     let server = iroh_relay::server::Server::spawn(config).await?;
-    tracing::info!("Embedded relay server running successfully");
+    tracing::info!("Embedded relay server running successfully with per-client rate limits");
     Ok(Some(server))
 }
 
 /// Token-bucket rate limiter state for egress throttling.
-/// Each peer session gets its own `SessionLimiter`; the aggregate is shared.
+/// Each peer session gets its own `SessionLimiter`; the aggregate is shared with its own refill clock
+/// to avoid N× aggregate over-refill (AUDIT-37).
+#[allow(dead_code)]
 struct SessionLimiter {
     /// Bytes remaining in the current token bucket for this session.
     session_tokens: f64,
     /// Maximum tokens (= max_session_bps).
     session_max: f64,
-    /// Shared aggregate bucket (across all sessions).
-    aggregate_tokens: Arc<tokio::sync::Mutex<f64>>,
+    /// Shared aggregate bucket (tokens, last_refill) across all sessions.
+    aggregate_state: Arc<tokio::sync::Mutex<(f64, Instant)>>,
     aggregate_max: f64,
     last_refill: Instant,
 }
 
+#[allow(dead_code)]
 impl SessionLimiter {
     fn new(
         max_session_bps: u32,
         max_aggregate_bps: u32,
-        shared_aggregate: Arc<tokio::sync::Mutex<f64>>,
+        shared_aggregate: Arc<tokio::sync::Mutex<(f64, Instant)>>,
     ) -> Self {
         SessionLimiter {
             session_tokens: max_session_bps as f64,
             session_max: max_session_bps as f64,
-            aggregate_tokens: shared_aggregate,
+            aggregate_state: shared_aggregate,
             aggregate_max: max_aggregate_bps as f64,
             last_refill: Instant::now(),
         }
     }
 
     /// Wait until `bytes` tokens are available in both the session and aggregate
-    /// buckets, then consume them. Returns immediately if both buckets have capacity.
+    /// buckets, then consume them. Chunks requests larger than `session_max` so
+    /// large writes never spin forever (AUDIT-37).
     async fn consume(&mut self, bytes: usize) {
-        let bytes = bytes as f64;
-        loop {
-            let now = Instant::now();
-            let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-            self.last_refill = now;
+        let mut remaining = bytes as f64;
+        let max_chunk = self.session_max.min(self.aggregate_max).max(1.0);
+        while remaining > 0.0 {
+            let chunk = remaining.min(max_chunk);
+            loop {
+                let now = Instant::now();
+                let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+                self.last_refill = now;
 
-            // Refill session bucket.
-            self.session_tokens =
-                (self.session_tokens + elapsed * self.session_max).min(self.session_max);
+                // Refill session bucket.
+                self.session_tokens =
+                    (self.session_tokens + elapsed * self.session_max).min(self.session_max);
 
-            // Refill aggregate bucket.
-            let mut agg = self.aggregate_tokens.lock().await;
-            *agg = (*agg + elapsed * self.aggregate_max).min(self.aggregate_max);
+                // Refill aggregate bucket using its own shared clock (prevents N× over-refill).
+                let mut agg = self.aggregate_state.lock().await;
+                let agg_elapsed = now.duration_since(agg.1).as_secs_f64();
+                agg.1 = now;
+                agg.0 = (agg.0 + agg_elapsed * self.aggregate_max).min(self.aggregate_max);
 
-            if self.session_tokens >= bytes && *agg >= bytes {
-                self.session_tokens -= bytes;
-                *agg -= bytes;
-                return;
+                if self.session_tokens >= chunk && agg.0 >= chunk {
+                    self.session_tokens -= chunk;
+                    agg.0 -= chunk;
+                    break;
+                }
+
+                drop(agg);
+                let wait_secs = (chunk / self.session_max).min(0.25).max(0.01);
+                tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
             }
-
-            // Not enough tokens — sleep for a proportional backoff and retry.
-            drop(agg);
-            let wait_secs = (bytes / self.session_max).min(1.0);
-            tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
+            remaining -= chunk;
         }
     }
 }
@@ -245,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_limiter_throttles() {
-        let agg = Arc::new(tokio::sync::Mutex::new(200_000.0));
+        let agg = Arc::new(tokio::sync::Mutex::new((200_000.0, Instant::now())));
         let mut limiter = SessionLimiter::new(100_000, 200_000, agg);
 
         // First consume succeeds immediately from full bucket
@@ -259,18 +311,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_aggregate_limiter_shared_pool() {
-        let shared_agg = Arc::new(tokio::sync::Mutex::new(100_000.0));
+        let shared_agg = Arc::new(tokio::sync::Mutex::new((100_000.0, Instant::now())));
         let mut s1 = SessionLimiter::new(100_000, 100_000, shared_agg.clone());
         let mut s2 = SessionLimiter::new(100_000, 100_000, shared_agg.clone());
 
         // s1 consumes 60k
         s1.consume(60_000).await;
-        let agg_val = *shared_agg.lock().await;
+        let agg_val = shared_agg.lock().await.0;
         assert!(agg_val <= 41_000.0);
 
         // s2 consumes 40k
         s2.consume(40_000).await;
-        let agg_val2 = *shared_agg.lock().await;
+        let agg_val2 = shared_agg.lock().await.0;
         assert!(agg_val2 <= 1_000.0);
     }
 }

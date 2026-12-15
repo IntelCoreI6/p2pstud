@@ -187,16 +187,15 @@ pub fn verify_receipt_signature(
     let Ok(pub_key) = recipient_node_id.parse::<PublicKey>() else {
         return false;
     };
-    if signature_hex.len() != 128 {
+    // SECURITY (AUDIT-41): Use hex::decode instead of byte-slicing UTF-8 strings (avoids panic on multi-byte chars).
+    let Ok(decoded) = hex::decode(signature_hex) else {
+        return false;
+    };
+    if decoded.len() != 64 {
         return false;
     }
     let mut sig_bytes = [0u8; 64];
-    for i in 0..64 {
-        sig_bytes[i] = match u8::from_str_radix(&signature_hex[i * 2..i * 2 + 2], 16) {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-    }
+    sig_bytes.copy_from_slice(&decoded);
     let sig = Signature::from_bytes(&sig_bytes);
     pub_key.verify(payload.as_bytes(), &sig).is_ok()
 }
@@ -207,11 +206,18 @@ pub struct CatalogSyncHandler {
     db: Arc<Database>,
     store: Option<iroh_blobs::store::fs::FsStore>,
     our_node_id: String,
+    expected_alpn: Vec<u8>,
 }
 
 impl CatalogSyncHandler {
     pub fn new(db: Arc<Database>, store: Option<iroh_blobs::store::fs::FsStore>, our_node_id: String) -> Self {
-        Self { db, store, our_node_id }
+        let expected_alpn = get_sync_alpn(&db);
+        Self {
+            db,
+            store,
+            our_node_id,
+            expected_alpn,
+        }
     }
 
     /// Process an incoming message and update local SQLite catalog.
@@ -224,15 +230,14 @@ impl CatalogSyncHandler {
                     if !is_valid_blob_hash(&r.hash) {
                         continue;
                     }
-                    if crate::storage::blob_tracker::is_blob_tombstoned(&self.db, &r.hash).unwrap_or(false) {
-                        continue;
-                    }
+                    // SECURITY (AUDIT-28): Do not short-circuit on is_blob_tombstoned here;
+                    // let upsert_remote_catalog_blob validate and purge any unauthorized preemptive tombstone.
                     let clean_name = sanitize_incoming_name(r.name.as_deref());
                     let _ = upsert_remote_catalog_blob(
                         &self.db,
                         &r.hash,
                         clean_name.as_deref(),
-                        r.size_bytes.min(100 * 1024 * 1024 * 1024),
+                        r.size_bytes.min(10 * 1024 * 1024 * 1024),
                         r.owner_node_id.as_deref(),
                         sender_peer_id,
                     );
@@ -276,9 +281,11 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&r.hash) {
                     return Ok(None);
                 }
-                if crate::storage::blob_tracker::is_blob_tombstoned(&self.db, &r.hash).unwrap_or(false) {
-                    return Ok(None);
-                }
+                // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
+                // SECURITY (AUDIT-29): Bind FileAdded owner_node_id to authenticated sender_peer_id
+                // so a peer cannot spoof another user's identity on first insert.
+                let effective_owner = sender_peer_id.or(r.owner_node_id.as_deref());
+                let capped_size = r.size_bytes.min(10 * 1024 * 1024 * 1024);
                 let clean_name = sanitize_incoming_name(r.name.as_deref());
 
                 if let Some(target_name) = clean_name.as_deref() {
@@ -306,8 +313,8 @@ impl CatalogSyncHandler {
                                 &self.db,
                                 &r.hash,
                                 Some(&new_incoming_name),
-                                r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                                r.owner_node_id.as_deref(),
+                                capped_size,
+                                effective_owner,
                                 sender_peer_id,
                             );
                         } else {
@@ -315,8 +322,8 @@ impl CatalogSyncHandler {
                                 &self.db,
                                 &r.hash,
                                 Some(target_name),
-                                r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                                r.owner_node_id.as_deref(),
+                                capped_size,
+                                effective_owner,
                                 sender_peer_id,
                             );
                         }
@@ -325,8 +332,8 @@ impl CatalogSyncHandler {
                             &self.db,
                             &r.hash,
                             Some(target_name),
-                            r.size_bytes.min(100 * 1024 * 1024 * 1024),
-                            r.owner_node_id.as_deref(),
+                            capped_size,
+                            effective_owner,
                             sender_peer_id,
                         );
                     }
@@ -361,10 +368,10 @@ impl CatalogSyncHandler {
                         .as_deref()
                         .map(|o| crate::storage::db::is_matching_node_id(o, &deleter_node_id))
                         .unwrap_or(false);
-                    let sender_matches = sender_peer_id.is_none()
-                        || sender_peer_id
-                            .map(|s| crate::storage::db::is_matching_node_id(s, &deleter_node_id))
-                            .unwrap_or(false);
+                    // SECURITY (AUDIT-60): Fail closed when sender_peer_id is None.
+                    let sender_matches = sender_peer_id
+                        .map(|s| crate::storage::db::is_matching_node_id(s, &deleter_node_id))
+                        .unwrap_or(false);
                     if is_owner && sender_matches {
                         let _ = delete_blob(&self.db, &hash);
                     } else {
@@ -577,6 +584,22 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
+                // SECURITY (AUDIT-46): Validate seeder_node_id is a real Ed25519 PublicKey and
+                // bind sender_peer_id to either the seeder or recipient to prevent third-party flooding.
+                if seeder_node_id.parse::<PublicKey>().is_err() {
+                    tracing::warn!("Discarded seeding receipt with invalid seeder_node_id");
+                    return Ok(None);
+                }
+                let sender_authorized = sender_peer_id
+                    .map(|s| {
+                        crate::storage::db::is_matching_node_id(s, &seeder_node_id)
+                            || crate::storage::db::is_matching_node_id(s, &recipient_node_id)
+                    })
+                    .unwrap_or(false);
+                if !sender_authorized {
+                    tracing::warn!("Discarded seeding receipt from unrelated third-party sender");
+                    return Ok(None);
+                }
                 // 1. Self-dealing check (AUDIT-18): compare canonicalized node IDs (case/encoding safe)
                 if crate::storage::db::is_matching_node_id(&recipient_node_id, &seeder_node_id) {
                     tracing::warn!("Discarded self-dealing seeding receipt");
@@ -635,9 +658,15 @@ impl CatalogSyncHandler {
                 Ok(None)
             }
             SyncMessage::FolderCreated { path } => {
-                // SECURITY (AUDIT-06): Sanitize folder path against traversal and Bidi characters
+                // SECURITY (AUDIT-06, AUDIT-46): Sanitize folder path and cap total virtual folders
+                const MAX_VIRTUAL_FOLDERS: usize = 500;
                 if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
-                    let _ = crate::storage::blob_tracker::create_virtual_folder(&self.db, &clean);
+                    let count = crate::storage::blob_tracker::list_virtual_folders(&self.db)
+                        .map(|v| v.len())
+                        .unwrap_or(MAX_VIRTUAL_FOLDERS);
+                    if count < MAX_VIRTUAL_FOLDERS {
+                        let _ = crate::storage::blob_tracker::create_virtual_folder(&self.db, &clean);
+                    }
                 } else {
                     tracing::warn!(path = %path, "Rejected FolderCreated with invalid path");
                 }
@@ -676,12 +705,21 @@ impl ProtocolHandler for CatalogSyncHandler {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
+            // SECURITY (AUDIT-27): Reject connections on stale routers after a network switch.
+            if this.expected_alpn != get_sync_alpn(&this.db) {
+                connection.close(4u32.into(), b"network_switched");
+                return Ok(());
+            }
+
             let remote_id = connection.remote_id();
-            register_active_peer(remote_id);
             let sender_peer = Some(remote_id.to_string());
 
             // Loop to accept all incoming bi-directional streams on this connection
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                if this.expected_alpn != get_sync_alpn(&this.db) {
+                    connection.close(4u32.into(), b"network_switched");
+                    break;
+                }
                 if !check_peer_sync_rate_limit(remote_id) {
                     tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; rejecting stream");
                     let _ = send.finish();
@@ -702,6 +740,9 @@ impl ProtocolHandler for CatalogSyncHandler {
                     {
                         crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
                         if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
+                            // SECURITY (AUDIT-43): Register peer only after a valid SyncMessage is parsed
+                            // on the active sync ALPN (prevents empty-connection Sybil eviction).
+                            register_active_peer(remote_id);
                             if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                 if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                     let len = reply_bytes.len() as u64;
@@ -756,7 +797,15 @@ fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
         lock.retain(|_, (_, ts)| now.duration_since(*ts) <= WINDOW_DURATION * 2);
     }
     if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_PEERS {
-        return false;
+        // SECURITY (AUDIT-43): Evict oldest tracked entry (LRU) rather than globally locking out
+        // all new legitimate peers under ephemeral-key floods.
+        if let Some(oldest_key) = lock
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| *k)
+        {
+            lock.remove(&oldest_key);
+        }
     }
 
     let entry = lock.entry(peer_id).or_insert((0, now));
@@ -789,6 +838,27 @@ pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
     }
 }
 
+/// Clear all registered active swarm peers (called on network switch, AUDIT-27).
+pub fn clear_active_peers() {
+    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
+        lock.clear();
+    }
+}
+
+/// Check whether `peer_id` has authenticated on the active swarm sync ALPN (AUDIT-27).
+pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
+    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
+        lock.contains(&peer_id)
+    } else {
+        false
+    }
+}
+
+/// Rate limit incoming blob connections per peer (AUDIT-27).
+pub fn check_peer_blob_rate_limit(peer_id: iroh::EndpointId) -> bool {
+    check_peer_sync_rate_limit(peer_id)
+}
+
 /// Retrieve all currently registered active peer endpoint IDs.
 pub fn get_active_peer_ids() -> Vec<iroh::EndpointId> {
     if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
@@ -812,29 +882,38 @@ pub async fn sync_catalog_with_peer(
     );
     let peer_id_str = peer_addr.id.to_string();
     let alpn = get_sync_alpn(db);
-    let connection = match endpoint.connect(peer_addr.clone(), &alpn).await {
-        Ok(c) => {
+    let connect_timeout = std::time::Duration::from_secs(10);
+    let io_timeout = std::time::Duration::from_secs(15);
+
+    // SECURITY (AUDIT-32): Bound connect and all stream I/O with explicit timeouts so a
+    // stalling peer cannot permanently freeze background discovery/anti-entropy loops.
+    let connection = match tokio::time::timeout(connect_timeout, endpoint.connect(peer_addr.clone(), &alpn)).await {
+        Ok(Ok(c)) => {
             register_active_peer(peer_addr.id);
             c
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             unregister_active_peer(peer_addr.id);
             return Err(e.into());
+        }
+        Err(_) => {
+            unregister_active_peer(peer_addr.id);
+            anyhow::bail!("Timed out connecting to peer {peer_id_str}");
         }
     };
 
     // Exchange version announcements for swarm median version calculation
     let my_node_id = endpoint.id().to_string();
     let my_version = env!("CARGO_PKG_VERSION").to_string();
-    if let Ok((mut ann_send, mut ann_recv)) = connection.open_bi().await {
+    if let Ok(Ok((mut ann_send, mut ann_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
         let ann_msg = SyncMessage::NodeAnnounce {
             node_id: my_node_id,
             app_version: my_version,
         };
         if let Ok(ann_bytes) = serde_json::to_vec(&ann_msg) {
-            let _ = ann_send.write_all(&ann_bytes).await;
+            let _ = tokio::time::timeout(io_timeout, ann_send.write_all(&ann_bytes)).await;
             let _ = ann_send.finish();
-            if let Ok(reply) = ann_recv.read_to_end(64 * 1024).await {
+            if let Ok(Ok(reply)) = tokio::time::timeout(io_timeout, ann_recv.read_to_end(64 * 1024)).await {
                 if let Ok(SyncMessage::NodeAnnounce { node_id: _, app_version }) = serde_json::from_slice(&reply) {
                     if is_valid_app_version(&app_version) {
                         let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, &app_version);
@@ -854,12 +933,12 @@ pub async fn sync_catalog_with_peer(
     // so any files deleted by their legitimate owners are purged locally and remotely before catalog exchange
     let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(db).unwrap_or_default();
     my_tombstones.truncate(500);
-    if let Ok((mut t_send, mut t_recv)) = connection.open_bi().await {
+    if let Ok(Ok((mut t_send, mut t_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
         let t_msg = SyncMessage::TombstoneDump(my_tombstones);
         if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
-            let _ = t_send.write_all(&t_bytes).await;
+            let _ = tokio::time::timeout(io_timeout, t_send.write_all(&t_bytes)).await;
             let _ = t_send.finish();
-            if let Ok(t_reply_bytes) = t_recv.read_to_end(1024 * 1024).await {
+            if let Ok(Ok(t_reply_bytes)) = tokio::time::timeout(io_timeout, t_recv.read_to_end(1024 * 1024)).await {
                 if let Ok(SyncMessage::TombstoneDump(mut remote_tombstones)) =
                     serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
                 {
@@ -880,7 +959,9 @@ pub async fn sync_catalog_with_peer(
         }
     }
 
-    let (mut send, mut recv) = connection.open_bi().await?;
+    let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out opening catalog sync stream"))??;
 
     let mut my_records = list_all_blobs(db)?;
     my_records.truncate(500);
@@ -896,11 +977,13 @@ pub async fn sync_catalog_with_peer(
     let msg = SyncMessage::CatalogDump(my_records);
     let bytes = serde_json::to_vec(&msg)?;
 
-    send.write_all(&bytes).await?;
+    tokio::time::timeout(io_timeout, send.write_all(&bytes))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out writing catalog sync payload"))??;
     let _ = send.finish();
 
     // Read the remote catalog response
-    if let Ok(reply_bytes) = recv.read_to_end(2 * 1024 * 1024).await {
+    if let Ok(Ok(reply_bytes)) = tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await {
         if let Ok(SyncMessage::CatalogDump(mut remote_records)) =
             serde_json::from_slice::<SyncMessage>(&reply_bytes)
         {
@@ -910,15 +993,13 @@ pub async fn sync_catalog_with_peer(
                 if !is_valid_blob_hash(&r.hash) {
                     continue;
                 }
-                if crate::storage::blob_tracker::is_blob_tombstoned(db, &r.hash).unwrap_or(false) {
-                    continue;
-                }
+                // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
                 let clean_name = sanitize_incoming_name(r.name.as_deref());
                 let _ = upsert_remote_catalog_blob(
                     db,
                     &r.hash,
                     clean_name.as_deref(),
-                    r.size_bytes.min(100 * 1024 * 1024 * 1024),
+                    r.size_bytes.min(10 * 1024 * 1024 * 1024),
                     r.owner_node_id.as_deref(),
                     Some(&peer_id_str),
                 );
@@ -963,10 +1044,10 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
         }
     };
 
-    // SECURITY (AUDIT-11): When the local endpoint is in relay-only mode (Campus Stealth / Privacy Shield),
-    // explicitly construct a relay-only EndpointAddr rather than dialing a bare EndpointId.
+    // SECURITY (AUDIT-11, AUDIT-30): Use the atomic Campus Stealth flag rather than checking
+    // local_addr.ip_addrs(), which still contains local bound socket IPs under AddrFilter::relay_only().
     let local_addr = endpoint.addr();
-    let relay_only = local_addr.ip_addrs().next().is_none();
+    let relay_only = crate::p2p::network_profile::is_campus_stealth_active();
     let local_relays: Vec<iroh::RelayUrl> = local_addr.relay_urls().cloned().collect();
 
     for peer_id in peers {
@@ -986,14 +1067,22 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
         tokio::spawn(async move {
-            if let Ok(conn) = ep.connect(peer_addr, &proto).await {
-                if let Ok((mut send, _)) = conn.open_bi().await {
-                    let len = payload.len() as u64;
-                    let _ = send.write_all(&payload).await;
-                    crate::p2p::bandwidth::record_global_upload(len);
-                    let _ = send.finish();
+            let task_timeout = std::time::Duration::from_secs(10);
+            let res = tokio::time::timeout(task_timeout, async move {
+                if let Ok(conn) = ep.connect(peer_addr, &proto).await {
+                    if let Ok((mut send, _)) = conn.open_bi().await {
+                        let len = payload.len() as u64;
+                        let _ = send.write_all(&payload).await;
+                        crate::p2p::bandwidth::record_global_upload(len);
+                        let _ = send.finish();
+                    }
+                    true
+                } else {
+                    false
                 }
-            } else {
+            })
+            .await;
+            if !matches!(res, Ok(true)) {
                 unregister_active_peer(peer_id);
             }
         });

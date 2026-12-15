@@ -58,13 +58,16 @@ interface FileRowProps {
   onInspectSecurity?: (file: FileEntry) => void;
 }
 
-const DANGEROUS_EXTENSIONS = [
-  '.exe', '.bat', '.cmd', '.msi', '.ps1', '.sh', '.bash', '.elf', '.bin', 
-  '.dll', '.so', '.dylib', '.vbs', '.js', '.vbe', '.wsf', '.wsh', '.scr', '.pif',
-  '.html', '.htm', '.xhtml', '.svg', '.docm', '.xlsm', '.pptm'
+export const DANGEROUS_EXTENSIONS = [
+  '.exe', '.bat', '.cmd', '.msi', '.msp', '.mst', '.ps1', '.ps2', '.psm1', '.psd1',
+  '.sh', '.bash', '.command', '.elf', '.bin', '.appimage', '.deb', '.rpm', '.pkg', '.dmg', '.app',
+  '.dll', '.so', '.dylib', '.vbs', '.js', '.jse', '.vbe', '.wsf', '.wsh', '.scr', '.pif',
+  '.lnk', '.url', '.hta', '.jar', '.iso', '.img', '.vhd', '.vhdx', '.com', '.cpl', '.reg', '.inf', '.msc', '.gadget',
+  '.html', '.htm', '.xhtml', '.svg',
+  '.doc', '.xls', '.ppt', '.docm', '.xlsm', '.pptm', '.dotm', '.xltm', '.potm', '.ppam', '.xlam', '.sldm',
 ];
 
-function isDangerousFile(filename: string): boolean {
+export function isDangerousFile(filename: string): boolean {
   const lower = filename.toLowerCase();
   return DANGEROUS_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }

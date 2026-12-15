@@ -23,12 +23,19 @@ FROM debian:bookworm-slim
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system p2pstud && \
+    useradd --system --gid p2pstud --home-dir /var/lib/p2pstud --shell /usr/sbin/nologin p2pstud && \
+    mkdir -p /var/lib/p2pstud && \
+    chown -R p2pstud:p2pstud /var/lib/p2pstud
 
 COPY --from=builder /build/target/release/anchor /usr/local/bin/anchor
 
 # Persistent volumes — blob storage and TLS certificates.
 VOLUME ["/var/lib/p2pstud", "/etc/letsencrypt"]
+
+# Run as unprivileged non-root user (AUDIT-40).
+USER p2pstud:p2pstud
 
 # Relay (QUIC + TCP on 443) and certbot renewal (HTTP on 80).
 EXPOSE 443/udp 443/tcp 80/tcp

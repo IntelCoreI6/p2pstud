@@ -36,6 +36,7 @@ import { usePeerStatus } from './hooks/usePeerStatus';
 import { useConnectionStatus } from './hooks/useConnectionStatus';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { FileTree } from './components/Explorer/FileTree';
+import { isDangerousFile } from './components/Explorer/FileRow';
 import { PdfViewer } from './components/Viewers/PdfViewer';
 import { MarkdownEditor } from './components/Viewers/MarkdownEditor';
 import { CacheSlider } from './components/Settings/CacheSlider';
@@ -1120,9 +1121,38 @@ export default function App() {
 
   const handleBatchDownload = async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
-    setToastMessage(`Starting download of ${hashes.length} file(s)...`);
-    for (const hash of hashes) {
-      await handleDownload(hash);
+
+    // SECURITY (AUDIT-50): Enforce quarantine skipping and dangerous-extension confirmation
+    // on batch downloads just like single-file actions.
+    const selectedFiles = hashes
+      .map((h) => files.find((f) => f.hash === h))
+      .filter((f): f is FileEntry => Boolean(f));
+
+    const quarantined = selectedFiles.filter((f) => Boolean(f.is_quarantined));
+    const safeCandidates = selectedFiles.filter((f) => !f.is_quarantined);
+    if (quarantined.length > 0) {
+      setToastMessage(
+        `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`
+      );
+    }
+    if (safeCandidates.length === 0) return;
+
+    const dangerous = safeCandidates.filter((f) => isDangerousFile(f.name || ''));
+    if (dangerous.length > 0) {
+      const sample = dangerous
+        .slice(0, 3)
+        .map((f) => f.name || f.hash.slice(0, 8))
+        .join(', ');
+      const ok = window.confirm(
+        `Security Warning: ${dangerous.length} selected file(s) have executable, script, or macro-capable extensions (${sample}).\n\n` +
+          `Only download files from classmates you trust. Continue downloading all ${safeCandidates.length} file(s)?`
+      );
+      if (!ok) return;
+    }
+
+    setToastMessage(`Starting download of ${safeCandidates.length} file(s)...`);
+    for (const file of safeCandidates) {
+      await handleDownload(file.hash);
     }
   };
 

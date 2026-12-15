@@ -2,12 +2,13 @@
 // Manages the lifecycle of the embedded Iroh node.
 // The engine is started once at app launch and held for the app's lifetime.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use iroh::endpoint::presets;
-use iroh::protocol::Router;
+use iroh::protocol::{ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore as BlobStore;
@@ -18,6 +19,51 @@ use crate::storage::db::Database;
 
 pub type NodeId = EndpointId;
 pub type NodeAddr = EndpointAddr;
+
+/// Authorization & resource-guard wrapper around `BlobsProtocol` (AUDIT-27).
+/// - Rejects connections on stale routers after a network switch.
+/// - Enforces battery pause (`should_pause_on_battery`) and per-peer rate limiting.
+/// - On private swarms (`network_secret` set), requires the remote peer to be authenticated
+///   on the active private `sync_alpn` before serving any blobs.
+#[derive(Debug, Clone)]
+struct GuardedBlobsProtocol {
+    inner: BlobsProtocol,
+    db: Arc<Database>,
+    expected_alpn: Vec<u8>,
+}
+
+impl ProtocolHandler for GuardedBlobsProtocol {
+    fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+        let this = self.clone();
+        async move {
+            let active_alpn = get_sync_alpn(&this.db);
+            if this.expected_alpn != active_alpn {
+                connection.close(4u32.into(), b"network_switched");
+                return Ok(());
+            }
+            if crate::p2p::network_profile::should_pause_on_battery(&this.db) {
+                connection.close(1u32.into(), b"paused_on_battery");
+                return Ok(());
+            }
+            let remote_id = connection.remote_id();
+            let is_private_swarm = active_alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN;
+            if is_private_swarm && !crate::p2p::sync::is_authenticated_swarm_peer(remote_id) {
+                tracing::warn!(remote = %remote_id, "Rejected unauthenticated blob request on private swarm");
+                connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                return Ok(());
+            }
+            if !crate::p2p::sync::check_peer_blob_rate_limit(remote_id) {
+                tracing::warn!(remote = %remote_id, "Rate-limited incoming blob connection");
+                connection.close(3u32.into(), b"rate_limited");
+                return Ok(());
+            }
+            this.inner.accept(connection).await
+        }
+    }
+}
 
 /// A running Iroh node with its blob store.
 /// Clone is cheap (all fields are Arc-wrapped).
@@ -34,11 +80,19 @@ pub struct IrohEngine {
 impl IrohEngine {
     /// Update the active sync ALPN and re-spawn the protocol router when switching swarm networks.
     pub fn update_network_alpn(&mut self, db: Arc<Database>) {
+        // SECURITY (AUDIT-27): Clear authenticated peer set from previous swarm so prior peers
+        // cannot access private-swarm blobs after switching networks.
+        crate::p2p::sync::clear_active_peers();
         let new_alpn = get_sync_alpn(&db);
         self.sync_alpn = new_alpn.clone();
+        let guarded_blobs = GuardedBlobsProtocol {
+            inner: (*self.blobs).clone(),
+            db: db.clone(),
+            expected_alpn: new_alpn.clone(),
+        };
         let sync_handler = Arc::new(CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string()));
         let router = Router::builder(self.endpoint.clone())
-            .accept(iroh_blobs::ALPN, (*self.blobs).clone())
+            .accept(iroh_blobs::ALPN, guarded_blobs)
             .accept(new_alpn, sync_handler);
         self._router = Arc::new(router.spawn());
     }
@@ -93,10 +147,12 @@ impl IrohEngine {
 
         let initial_addr_filter = match initial_profile {
             crate::p2p::network_profile::NetworkProfile::Campus => {
+                crate::p2p::network_profile::set_campus_stealth_flag(true);
                 tracing::info!("Campus network profile active at startup: using AddrFilter::relay_only() for stealth port 443 tunneling");
                 iroh::endpoint_info::AddrFilter::relay_only()
             }
             crate::p2p::network_profile::NetworkProfile::Trusted => {
+                crate::p2p::network_profile::set_campus_stealth_flag(false);
                 iroh::endpoint_info::AddrFilter::unfiltered()
             }
         };
@@ -147,9 +203,14 @@ impl IrohEngine {
 
         let sync_alpn = get_sync_alpn(&db);
         let blobs = Arc::new(BlobsProtocol::new(&store, None));
+        let guarded_blobs = GuardedBlobsProtocol {
+            inner: (*blobs).clone(),
+            db: db.clone(),
+            expected_alpn: sync_alpn.clone(),
+        };
         let sync_handler = Arc::new(CatalogSyncHandler::new(db.clone(), Some(store.clone()), node_id.to_string()));
         let router = Router::builder(endpoint.clone())
-            .accept(iroh_blobs::ALPN, (*blobs).clone())
+            .accept(iroh_blobs::ALPN, guarded_blobs)
             .accept(sync_alpn.clone(), sync_handler);
         let running_router = router.spawn();
 
@@ -178,7 +239,11 @@ impl IrohEngine {
                                 addr,
                                 bg_endpoint.addr().relay_urls().cloned(),
                             );
-                            let _ = sync_catalog_with_peer(&bg_endpoint, &bg_db, Some(&bg_store), sanitized).await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                sync_catalog_with_peer(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -192,7 +257,11 @@ impl IrohEngine {
                             addr,
                             bg_endpoint.addr().relay_urls().cloned(),
                         );
-                        let _ = sync_catalog_with_peer(&bg_endpoint, &bg_db, Some(&bg_store), sanitized).await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            sync_catalog_with_peer(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
+                        )
+                        .await;
                     }
                 }
             }

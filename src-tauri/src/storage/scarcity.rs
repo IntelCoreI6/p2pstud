@@ -121,9 +121,14 @@ pub fn spawn_scarcity_worker(
         loop {
             interval.tick().await;
 
-            let guard = engine_lock.read().await;
-            let Some(engine) = guard.as_ref() else {
-                continue;
+            // SECURITY (AUDIT-38): Clone IrohEngine and drop the RwLock read guard immediately
+            // so network switches (`engine_lock.write().await`) are never starved by downloads or sleeps.
+            let engine = {
+                let guard = engine_lock.read().await;
+                match guard.as_ref() {
+                    Some(e) => e.clone(),
+                    None => continue,
+                }
             };
 
             // 0. Battery power check
@@ -166,7 +171,7 @@ pub fn spawn_scarcity_worker(
             }
 
             // 2. Find endangered 1-seed blob
-            let target_blob = match find_endangered_blob(&db, engine).await {
+            let target_blob = match find_endangered_blob(&db, &engine).await {
                 Ok(Some(blob)) => blob,
                 Ok(None) => continue,
                 Err(err) => {
@@ -255,7 +260,12 @@ pub fn spawn_scarcity_worker(
             let download_res = async {
                 let start_time = tokio::time::Instant::now();
                 let downloader = engine.store.downloader(&engine.endpoint);
-                downloader.download(target_hash, vec![seeder_node_id]).await?;
+                tokio::time::timeout(
+                    Duration::from_secs(120),
+                    downloader.download(target_hash, vec![seeder_node_id]),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Scarcity download timed out"))??;
 
                 let actual_size = crate::storage::hosting_worker::get_cached_blob_size(
                     &engine.store,
@@ -314,6 +324,15 @@ pub fn spawn_scarcity_worker(
                             daily_budget,
                             "Auto-replicated blob actual size exceeded daily SSD write budget — evicting"
                         );
+                        // SECURITY (AUDIT-38): Persist true verified size_bytes so a peer advertising
+                        // size_bytes = 0 cannot trigger infinite re-download SSD wear loops.
+                        {
+                            let conn = db.lock();
+                            let _ = conn.execute(
+                                "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
+                                rusqlite::params![actual_size as i64, &target_blob.hash],
+                            );
+                        }
                         let _ = engine.store.tags().delete(target_blob.hash.as_bytes()).await;
                         if let Some(name) = &target_blob.name {
                             let _ = engine.store.tags().delete(name.as_bytes()).await;

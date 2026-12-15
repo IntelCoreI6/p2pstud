@@ -274,6 +274,37 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
         return Ok(false);
     }
 
+    // SECURITY (AUDIT-28): Reject remote tombstones with future timestamps (> now + 300s)
+    // to prevent i64::MAX tombstone eclipse attacks, and cap remote tombstones per signer.
+    if !is_local_origin {
+        let now = now_unix();
+        if tombstone.deleted_at > now.saturating_add(300) {
+            tracing::warn!(
+                hash = %tombstone.hash,
+                deleted_at = tombstone.deleted_at,
+                now,
+                "Rejected remote deletion tombstone with future timestamp"
+            );
+            return Ok(false);
+        }
+        let owner_tombstone_count: i64 = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
+                params![tombstone.owner_node_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        };
+        if owner_tombstone_count >= 200 {
+            tracing::warn!(
+                owner = %tombstone.owner_node_id,
+                "Rejected remote deletion tombstone: per-peer tombstone cap reached"
+            );
+            return Ok(false);
+        }
+    }
+
     // 2. If the file is known locally and this is a remote tombstone from the network,
     // verify pinned immunity and that the tombstone owner matches the known non-null owner.
     let mut had_local_blob = false;
@@ -851,6 +882,23 @@ fn upsert_blob_internal(
         if name_matches && owner_matches && pinned_matches && size_matches && presence_matches {
             // Already completely synchronized and identical. Skip SQLite write.
             return Ok(());
+        }
+    } else if !locally_present {
+        // SECURITY (AUDIT-29): Cap uncached catalog inserts per remote owner to prevent
+        // catalog flooding and path squatting from a single peer.
+        const MAX_UNCACHED_PER_OWNER: i64 = 500;
+        if let Some(owner) = owner_node_id.or(sender_peer_id) {
+            let existing_uncached: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                    params![owner],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if existing_uncached >= MAX_UNCACHED_PER_OWNER {
+                tracing::warn!(owner = %owner, "Rejected remote catalog insert: per-owner uncached cap reached");
+                return Ok(());
+            }
         }
     }
 
@@ -1573,6 +1621,10 @@ pub fn delete_virtual_folder_recursive(
     let mut tombstones = Vec::new();
     let mut foreign_files: Vec<String> = Vec::new();
 
+    // SECURITY (AUDIT-25): Compute network domain BEFORE acquiring `db.lock()` to prevent
+    // a guaranteed non-reentrant std::sync::Mutex deadlock when signing tombstones.
+    let net_domain = crate::p2p::sync::get_network_domain(db);
+
     {
         let conn = db.lock();
         let mut stmt = conn.prepare(
@@ -1604,7 +1656,6 @@ pub fn delete_virtual_folder_recursive(
 
             // Generate a signed tombstone for every deleted file so this node never re-accepts it
             if let (Some(our_id), Some(sk)) = (our_node_id, secret_key) {
-                let net_domain = crate::p2p::sync::get_network_domain(db);
                 let tombstone = DeletionTombstone::create_signed_for_network(
                     hash.clone(),
                     our_id.to_string(),
@@ -1636,17 +1687,17 @@ pub fn delete_virtual_folder_recursive(
         let _ = record_deletion_tombstone_local(db, t);
     }
 
-    // Now delete from local_blobs, file_seeds, and virtual_folders
+    // Now delete from local_blobs, file_seeds, and virtual_folders (AUDIT-26: include ESCAPE '\\')
     let conn = db.lock();
     conn.execute(
-        "DELETE FROM local_blobs WHERE name = ?1 OR name LIKE ?2",
+        "DELETE FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
         params![exact_match, subfolder_prefix],
     )?;
     for hash in &deleted_hashes {
         let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
     }
     conn.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2",
+        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
         params![exact_match, subfolder_prefix],
     )?;
 

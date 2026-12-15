@@ -244,7 +244,9 @@ export function NetworkSettings() {
       setNetworkSecret(secret);
       await fetchDatabases();
       await loadNetworkInfo();
-      alert(`Switched active network to: ${secret || 'Default Open Network'}`);
+      const targetMeta = databases.find((d) => d.network_secret === secret);
+      const safeLabel = secret ? (targetMeta?.display_name || 'Private Network') : 'Default Open Network';
+      alert(`Switched active network to: ${safeLabel}`);
     } catch (err) {
       alert(`Failed to switch network: ${err}`);
     } finally {
@@ -839,7 +841,7 @@ export function NetworkSettings() {
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
                 <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                Transfer Seedable Files from: <code className="bg-white px-1.5 py-0.5 rounded border border-gray-200">{transferSource || 'Default Open Network'}</code>
+                Transfer Seedable Files from: <code className="bg-white px-1.5 py-0.5 rounded border border-gray-200">{transferSource ? 'Private Network (hidden)' : 'Default Open Network'}</code>
               </span>
               <button
                 onClick={() => setTransferSource(null)}
@@ -856,7 +858,7 @@ export function NetworkSettings() {
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-gray-700">Destination Network Passphrase</label>
               <input
-                type="text"
+                type="password"
                 placeholder="Enter target network secret (or leave blank for Default Open Network)"
                 value={transferTarget}
                 onChange={(e) => setTransferTarget(e.target.value)}

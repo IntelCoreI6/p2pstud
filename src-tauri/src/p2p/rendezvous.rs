@@ -26,9 +26,15 @@ pub struct RendezvousAnnouncement {
 }
 
 impl RendezvousAnnouncement {
-    /// Create and cryptographically sign a rendezvous announcement.
-    pub fn sign(node_id: String, ticket: String, timestamp: u64, secret_key: &SecretKey) -> Self {
-        let payload = format!("{node_id}:{ticket}:{timestamp}");
+    /// Create and cryptographically sign a rendezvous announcement with explicit domain/topic separation (AUDIT-60).
+    pub fn sign_for_topic(
+        node_id: String,
+        ticket: String,
+        timestamp: u64,
+        topic: &str,
+        secret_key: &SecretKey,
+    ) -> Self {
+        let payload = format!("p2pstud-rendezvous-v2:{topic}:{node_id}:{ticket}:{timestamp}");
         let sig = secret_key.sign(payload.as_bytes());
         let signature = hex::encode(sig.to_bytes());
         Self {
@@ -39,57 +45,121 @@ impl RendezvousAnnouncement {
         }
     }
 
-    /// Verify the Ed25519 signature of the announcing node (VULN-04).
-    pub fn verify(&self) -> bool {
-        let Ok(pk) = self.node_id.parse::<iroh::PublicKey>() else { return false };
-        let payload = format!("{}:{}:{}", self.node_id, self.ticket, self.timestamp);
-        let Ok(sig_bytes) = hex::decode(&self.signature) else { return false };
-        if sig_bytes.len() != 64 { return false; }
+    /// Create and cryptographically sign a rendezvous announcement (default domain).
+    pub fn sign(node_id: String, ticket: String, timestamp: u64, secret_key: &SecretKey) -> Self {
+        Self::sign_for_topic(node_id, ticket, timestamp, "default", secret_key)
+    }
+
+    /// Verify the Ed25519 signature of the announcing node bound to `topic` (VULN-04, AUDIT-60).
+    pub fn verify_for_topic(&self, topic: &str) -> bool {
+        let Ok(pk) = self.node_id.parse::<iroh::PublicKey>() else {
+            return false;
+        };
+        let payload = format!(
+            "p2pstud-rendezvous-v2:{}:{}:{}:{}",
+            topic, self.node_id, self.ticket, self.timestamp
+        );
+        let Ok(sig_bytes) = hex::decode(&self.signature) else {
+            return false;
+        };
+        if sig_bytes.len() != 64 {
+            return false;
+        }
         let mut arr = [0u8; 64];
         arr.copy_from_slice(&sig_bytes);
         let sig = iroh::Signature::from_bytes(&arr);
         pk.verify(payload.as_bytes(), &sig).is_ok()
     }
+
+    /// Verify the Ed25519 signature of the announcing node (default domain).
+    pub fn verify(&self) -> bool {
+        self.verify_for_topic("default")
+    }
 }
 
-/// Obfuscate ticket payload using a stream derived from the network secret (VULN-09)
+/// Derive stretched encryption and MAC keys from the swarm secret using iterated BLAKE3 KDF (AUDIT-42).
+fn derive_ticket_keys(secret: &str) -> ([u8; 32], [u8; 32]) {
+    let clean = secret.trim();
+    let mut state = blake3::derive_key("p2pstud-ticket-kdf-v2", clean.as_bytes());
+    // Iterated key stretching raises offline dictionary brute-force cost on weak passphrases.
+    for round in 0u32..4096 {
+        let mut h = blake3::Hasher::new_keyed(&state);
+        h.update(&round.to_le_bytes());
+        h.update(clean.as_bytes());
+        state = *h.finalize().as_bytes();
+    }
+    let enc_key = blake3::derive_key("p2pstud-ticket-enc-v2", &state);
+    let mac_key = blake3::derive_key("p2pstud-ticket-mac-v2", &state);
+    (enc_key, mac_key)
+}
+
+/// Authenticated encryption for ticket payloads using per-announcement 24-byte CSPRNG nonce,
+/// BLAKE3-XOF stream cipher, and Encrypt-then-MAC keyed BLAKE3 tag (AUDIT-42).
 pub fn obfuscate_ticket(ticket: &str, secret: &str) -> String {
-    let clean = secret.trim();
-    let key_phrase = if clean.is_empty() {
-        "p2pstud-open-ticket-v1".to_string()
-    } else {
-        format!("p2pstud-envelope-v1:{clean}")
-    };
-    let key = iroh_blobs::Hash::new(key_phrase.as_bytes());
-    let key_bytes = key.as_bytes();
+    let (enc_key, mac_key) = derive_ticket_keys(secret);
+    // 24-byte CSPRNG nonce from OS entropy via SecretKey::generate()
+    let raw_rand = SecretKey::generate().to_bytes();
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&raw_rand[..24]);
 
-    let bytes = ticket.as_bytes();
-    let masked: Vec<u8> = bytes
+    let plaintext = ticket.as_bytes();
+    let mut keystream = vec![0u8; plaintext.len()];
+    let mut xof = blake3::Hasher::new_keyed(&enc_key);
+    xof.update(&nonce);
+    xof.finalize_xof().fill(&mut keystream);
+
+    let ciphertext: Vec<u8> = plaintext
         .iter()
-        .enumerate()
-        .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
+        .zip(keystream.iter())
+        .map(|(&p, &k)| p ^ k)
         .collect();
-    hex::encode(masked)
+
+    let mut mac = blake3::Hasher::new_keyed(&mac_key);
+    mac.update(&nonce);
+    mac.update(&ciphertext);
+    let tag = mac.finalize();
+
+    let mut out = Vec::with_capacity(24 + ciphertext.len() + 32);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(tag.as_bytes());
+    format!("v2:{}", hex::encode(out))
 }
 
-/// Deobfuscate ticket payload
-pub fn deobfuscate_ticket(hex_str: &str, secret: &str) -> Option<String> {
-    let Ok(masked) = hex::decode(hex_str) else { return None };
-    let clean = secret.trim();
-    let key_phrase = if clean.is_empty() {
-        "p2pstud-open-ticket-v1".to_string()
-    } else {
-        format!("p2pstud-envelope-v1:{clean}")
-    };
-    let key = iroh_blobs::Hash::new(key_phrase.as_bytes());
-    let key_bytes = key.as_bytes();
+/// Decrypt and authenticate a ticket payload (AUDIT-42).
+pub fn deobfuscate_ticket(encoded: &str, secret: &str) -> Option<String> {
+    let hex_part = encoded.strip_prefix("v2:")?;
+    let raw = hex::decode(hex_part).ok()?;
+    if raw.len() < 24 + 32 {
+        return None;
+    }
+    let (nonce, rest) = raw.split_at(24);
+    let (ciphertext, tag_slice) = rest.split_at(rest.len() - 32);
+    let mut tag_arr = [0u8; 32];
+    tag_arr.copy_from_slice(tag_slice);
+    let expected_tag = blake3::Hash::from_bytes(tag_arr);
 
-    let bytes: Vec<u8> = masked
+    let (enc_key, mac_key) = derive_ticket_keys(secret);
+    let mut mac = blake3::Hasher::new_keyed(&mac_key);
+    mac.update(nonce);
+    mac.update(ciphertext);
+    let computed_tag = mac.finalize();
+    // blake3::Hash PartialEq is constant-time.
+    if computed_tag != expected_tag {
+        return None;
+    }
+
+    let mut keystream = vec![0u8; ciphertext.len()];
+    let mut xof = blake3::Hasher::new_keyed(&enc_key);
+    xof.update(nonce);
+    xof.finalize_xof().fill(&mut keystream);
+
+    let plaintext: Vec<u8> = ciphertext
         .iter()
-        .enumerate()
-        .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
+        .zip(keystream.iter())
+        .map(|(&c, &k)| c ^ k)
         .collect();
-    String::from_utf8(bytes).ok()
+    String::from_utf8(plaintext).ok()
 }
 
 /// Derive a deterministic, opaque rendezvous topic string from the swarm passphrase.
@@ -152,6 +222,7 @@ pub fn start_swarm_rendezvous(
         let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
 
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
             .build()
         {
@@ -226,10 +297,17 @@ pub async fn run_rendezvous_cycle(
     db: &Arc<Database>,
     store: &iroh_blobs::store::fs::FsStore,
 ) -> Result<()> {
-    // 1. Determine candidate rendezvous server URLs
+    // 1. Determine candidate rendezvous server URLs (AUDIT-45: enforce https:// & non-private host)
     let custom_server = db.get_setting("rendezvous_url").unwrap_or_default();
     let servers: Vec<&str> = match custom_server.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => vec![s],
+        Some(s) if !s.is_empty() => {
+            if let Err(e) = crate::p2p::relay::validate_https_remote_url(s) {
+                tracing::warn!("Ignoring unsafe custom rendezvous_url: {e}");
+                DEFAULT_RENDEZVOUS_SERVERS.to_vec()
+            } else {
+                vec![s]
+            }
+        }
         _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
     };
 
@@ -240,7 +318,7 @@ pub async fn run_rendezvous_cycle(
         .unwrap_or_default();
     let topic = derive_rendezvous_topic(&secret);
 
-    // 3. Prepare our signed & ticket-obfuscated announcement (VULN-04 & VULN-09)
+    // 3. Prepare our signed & authenticated-encrypted announcement (VULN-04, AUDIT-42, AUDIT-60)
     let our_node_id = endpoint.id().to_string();
     let our_addr = crate::p2p::network_profile::get_sanitized_our_addr(endpoint, db);
     let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
@@ -250,7 +328,13 @@ pub async fn run_rendezvous_cycle(
         .unwrap_or_default()
         .as_secs();
 
-    let announcement = RendezvousAnnouncement::sign(our_node_id.clone(), masked_ticket, now, secret_key);
+    let announcement = RendezvousAnnouncement::sign_for_topic(
+        our_node_id.clone(),
+        masked_ticket,
+        now,
+        &topic,
+        secret_key,
+    );
     let payload = serde_json::to_string(&announcement)?;
 
     let mut dials_attempted = 0usize;
@@ -298,24 +382,39 @@ pub async fn run_rendezvous_cycle(
                                         if peer.node_id != our_node_id
                                             && is_valid_announcement_timestamp(peer.timestamp, now)
                                         {
-                                            // AUDIT-19: Deduplicate peer.node_id per cycle so one peer
+                                            // SECURITY (AUDIT-31 & AUDIT-60): Verify cryptographic signature bound to
+                                            // `topic` BEFORE inserting into `seen_peers` so forged announcements cannot
+                                            // eclipse legitimate peers in the same poll cycle.
+                                            if !peer.verify_for_topic(&topic) {
+                                                tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid signature");
+                                                continue;
+                                            }
+
+                                            // AUDIT-19: Deduplicate verified peer.node_id per cycle so one peer
                                             // cannot eclipse all MAX_DIALS_PER_CYCLE slots.
                                             let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
                                             if !seen_peers.insert(canonical_peer) {
                                                 continue;
                                             }
 
-                                            // VULN-04: Cryptographic verification of announcement signature
-                                            if !peer.verify() {
-                                                tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid signature");
+                                            // SECURITY (AUDIT-42): Decrypt and authenticate ticket; reject unauthenticated
+                                            // tickets rather than falling back to raw plaintext.
+                                            let Some(ticket_str) = deobfuscate_ticket(&peer.ticket, &secret) else {
+                                                tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid/unauthenticated ticket");
                                                 continue;
-                                            }
+                                            };
 
-                                            // VULN-09: Deobfuscate ticket using network secret
-                                            let ticket_str = deobfuscate_ticket(&peer.ticket, &secret)
-                                                .unwrap_or(peer.ticket);
-
-                                            connect_and_sync_discovered_peer(endpoint, db, store, &ticket_str, &peer.node_id).await;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(30),
+                                                connect_and_sync_discovered_peer(
+                                                    endpoint,
+                                                    db,
+                                                    store,
+                                                    &ticket_str,
+                                                    &peer.node_id,
+                                                ),
+                                            )
+                                            .await;
                                             dials_attempted += 1;
                                         }
                                     }
@@ -380,10 +479,14 @@ pub(crate) async fn connect_and_sync_discovered_peer(
     // Connect using swarm sync ALPN directly
     if let Ok(()) = sync_catalog_with_peer(endpoint, db, Some(store), addr.clone()).await {
         tracing::info!(peer = %node_id_str, "Successfully auto-connected to peer via swarm rendezvous!");
-        // Warm up blobs connection in background for fast file transfers
+        // Warm up blobs connection in background for fast file transfers (bounded by timeout, AUDIT-32)
         let bg_ep = endpoint.clone();
         tokio::spawn(async move {
-            let _ = bg_ep.connect(addr, iroh_blobs::ALPN).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                bg_ep.connect(addr, iroh_blobs::ALPN),
+            )
+            .await;
         });
     }
 }

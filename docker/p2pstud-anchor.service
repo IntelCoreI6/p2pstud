@@ -18,16 +18,25 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
 
-# Harden the service.
+# Harden the service (AUDIT-61).
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+MemoryDenyWriteExecute=true
 ReadWritePaths=/var/lib/p2pstud
 
-# Allow binding privileged ports (if running custom relay on 443).
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Zero-domain `--no-relay` mode requires zero Linux capabilities.
+# If running an embedded relay directly on port 443, uncomment CAP_NET_BIND_SERVICE:
+CapabilityBoundingSet=
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target

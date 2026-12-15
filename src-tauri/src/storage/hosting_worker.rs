@@ -189,7 +189,14 @@ pub async fn run_hosting_fill_pass(
         for seeder in candidate_seeders {
             if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
                 let downloader = engine.store.downloader(&engine.endpoint);
-                if downloader.download(parsed_hash, vec![seeder_id]).await.is_ok() {
+                if matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(120),
+                        downloader.download(parsed_hash, vec![seeder_id]),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
                     if let Some(actual_size) = get_cached_blob_size(&engine.store, &parsed_hash).await {
                         actual_downloaded_size = Some(actual_size);
                         break;
@@ -199,8 +206,9 @@ pub async fn run_hosting_fill_pass(
         }
 
         if let Some(actual_size) = actual_downloaded_size {
-            // AUDIT-13: If actual downloaded size exceeds remaining target quota (e.g. peer
-            // advertised size_bytes = 0), evict the blob immediately so quota cannot be bypassed.
+            // AUDIT-13 & AUDIT-38: If actual downloaded size exceeds remaining target quota (e.g. peer
+            // advertised size_bytes = 0), persist true size_bytes and evict immediately so quota
+            // cannot be bypassed and the worker never re-downloads it in an infinite SSD wear loop.
             if target_bytes < u64::MAX && current_cached_bytes.saturating_add(actual_size) > target_bytes {
                 tracing::warn!(
                     hash = %missing.hash,
@@ -209,6 +217,13 @@ pub async fn run_hosting_fill_pass(
                     target_bytes,
                     "Auto-hosted blob actual size exceeds target quota — evicting"
                 );
+                {
+                    let conn = db.lock();
+                    let _ = conn.execute(
+                        "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
+                        rusqlite::params![actual_size as i64, &missing.hash],
+                    );
+                }
                 let _ = engine.store.tags().delete(missing.hash.as_bytes()).await;
                 if let Some(name) = &missing.name {
                     let _ = engine.store.tags().delete(name.as_bytes()).await;
@@ -260,9 +275,13 @@ pub fn spawn_hosting_worker(
         loop {
             interval.tick().await;
 
-            let guard = engine_lock.read().await;
-            if let Some(engine) = guard.as_ref() {
-                if let Err(e) = run_hosting_fill_pass(&db, engine, Some(&bandwidth)).await {
+            // SECURITY (AUDIT-38): Clone IrohEngine and drop the RwLock read guard before downloading.
+            let engine_opt = {
+                let guard = engine_lock.read().await;
+                guard.clone()
+            };
+            if let Some(engine) = engine_opt {
+                if let Err(e) = run_hosting_fill_pass(&db, &engine, Some(&bandwidth)).await {
                     tracing::debug!("Hosting worker pass note: {:#}", e);
                 }
             }

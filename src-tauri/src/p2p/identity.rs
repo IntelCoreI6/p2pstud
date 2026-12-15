@@ -10,22 +10,54 @@ use iroh::SecretKey;
 /// Path within the app data directory where the secret key is stored.
 const KEY_FILENAME: &str = "iroh_secret.key";
 
+/// Zeroize sensitive byte slices in memory before dropping (AUDIT-44).
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, mutable reference within `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Load the node's secret key from disk, or generate and persist a new one.
 pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
     let key_path = data_dir.join(KEY_FILENAME);
 
     if key_path.exists() {
-        let bytes = std::fs::read(&key_path)
+        // AUDIT-44: Audit and tighten permissions on existing secret key files at load time.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&key_path) {
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    tracing::warn!("Secret key file had overly permissive mode; tightening to 0600");
+                    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Err(e) = restrict_file_to_current_user(&key_path) {
+                tracing::warn!("Could not re-verify secret key ACL on load: {e}");
+            }
+        }
+
+        let mut bytes = std::fs::read(&key_path)
             .with_context(|| format!("reading secret key from {}", key_path.display()))?;
 
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-            anyhow::anyhow!("secret key file has wrong length — delete it to regenerate")
-        })?;
-
-        Ok(SecretKey::from_bytes(&arr))
+        if bytes.len() != 32 {
+            zeroize_bytes(&mut bytes);
+            anyhow::bail!("secret key file has wrong length — delete it to regenerate");
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        zeroize_bytes(&mut bytes);
+        let key = SecretKey::from_bytes(&arr);
+        zeroize_bytes(&mut arr);
+        Ok(key)
     } else {
         let key = SecretKey::generate();
-        let bytes = key.to_bytes();
+        let mut bytes = key.to_bytes();
 
         // Write atomically via a temp file, then rename.
         let tmp = key_path.with_extension("tmp");
@@ -41,16 +73,30 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
                 .mode(0o600)
                 .open(&tmp)
                 .with_context(|| format!("creating secure key file at {}", tmp.display()))?;
-            file.write_all(&bytes)
-                .with_context(|| format!("writing secret key to {}", tmp.display()))?;
+            let write_res = file.write_all(&bytes);
+            zeroize_bytes(&mut bytes);
+            write_res.with_context(|| format!("writing secret key to {}", tmp.display()))?;
         }
 
         #[cfg(not(unix))]
         {
-            std::fs::write(&tmp, bytes)
-                .with_context(|| format!("writing secret key to {}", tmp.display()))?;
+            // AUDIT-44: Create empty temp file and restrict ACL BEFORE writing secret bytes
+            // to eliminate the TOCTOU window where inherited ACLs expose the key.
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .with_context(|| format!("creating secure temp key file at {}", tmp.display()))?;
             #[cfg(windows)]
-            restrict_file_to_current_user(&tmp)?;
+            if let Err(e) = restrict_file_to_current_user(&tmp) {
+                zeroize_bytes(&mut bytes);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            let write_res = std::fs::write(&tmp, &bytes);
+            zeroize_bytes(&mut bytes);
+            write_res.with_context(|| format!("writing secret key to {}", tmp.display()))?;
         }
 
         std::fs::rename(&tmp, &key_path)
@@ -64,11 +110,10 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
     }
 }
 
-/// On Windows, remove the "Everyone" ACE and restrict the key file to the
-/// current user only. Uses the `icacls` system utility (available on all
-/// modern Windows versions).
+/// On Windows, remove inherited ACEs and restrict the key file to the
+/// current user only using `%SystemRoot%\System32\icacls.exe` (AUDIT-44).
 #[cfg(windows)]
-fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()> {
+pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
@@ -80,17 +125,54 @@ fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()> {
         std::env::current_dir().unwrap_or_default().join(path)
     };
     let path_str = full_path.to_string_lossy();
-    let username = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .context("cannot determine current user name for file ACL restriction")?;
+
+    // Resolve absolute System32\icacls.exe to prevent PATH hijacking (AUDIT-44).
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let icacls_exe = std::path::PathBuf::from(&sys_root)
+        .join("System32")
+        .join("icacls.exe");
+    let whoami_exe = std::path::PathBuf::from(&sys_root)
+        .join("System32")
+        .join("whoami.exe");
+
+    // Prefer the current user's SID via `whoami /user /fo csv /nh` (works on domain/Entra/AzureAD accounts),
+    // falling back to `USERDOMAIN\USERNAME` or `USERNAME` if unavailable.
+    let principal = Command::new(&whoami_exe)
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .and_then(|out| {
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Format: "DOMAIN\User","S-1-5-21-..."
+            let sid = text.trim().rsplit(',').next()?.trim().trim_matches('"');
+            if sid.starts_with("S-1-") {
+                Some(format!("*{sid}"))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok()?;
+            if let Ok(domain) = std::env::var("USERDOMAIN") {
+                if !domain.is_empty() {
+                    return Some(format!("{domain}\\{user}"));
+                }
+            }
+            Some(user)
+        })
+        .context("cannot determine current user SID/name for file ACL restriction")?;
 
     // Remove inherited permissions and grant current user full control only.
-    let status = Command::new("icacls")
+    let status = Command::new(&icacls_exe)
         .args([
             path_str.as_ref(),
             "/inheritance:r", // remove inherited ACEs
             "/grant:r",
-            &format!("{}:(F)", username),
+            &format!("{principal}:(F)"),
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
