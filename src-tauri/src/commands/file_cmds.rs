@@ -2639,8 +2639,38 @@ mod tests {
         // AUDIT-08: Shebang script disguised as .pdf must be rejected
         assert!(is_executable_masquerading_as_doc(Path::new("notes.pdf"), b"#!/bin/sh\nrm -rf /"));
 
-        // Legitimate OOXML .docx (ZIP PK\x03\x04)
-        assert!(!is_executable_masquerading_as_doc(Path::new("report.docx"), b"PK\x03\x04dummy"));
+        // AUDIT-52: Truncated/corrupt ZIP claiming to be .docx must fail closed
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), b"PK\x03\x04dummy"));
+
+        // Legitimate macro-free OOXML .docx (valid ZIP containing word/document.xml)
+        let valid_docx = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                z.start_file("word/document.xml", opts).unwrap();
+                z.write_all(b"<w:document/>").unwrap();
+                z.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        assert!(!is_executable_masquerading_as_doc(Path::new("report.docx"), &valid_docx));
+
+        // AUDIT-52: OOXML .docx containing embedded VBA macros (word/vbaProject.bin) must be rejected
+        let macro_docx = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                z.start_file("word/vbaProject.bin", opts).unwrap();
+                z.write_all(b"macro-payload").unwrap();
+                z.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &macro_docx));
 
         // Legitimate PDF (starts with %PDF-)
         let real_pdf = b"%PDF-1.7\n%\xb5\xed\xae\xfb\n";
