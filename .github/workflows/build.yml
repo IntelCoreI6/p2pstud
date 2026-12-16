@@ -128,22 +128,6 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Collect release assets and generate SHA256SUMS.txt
-        shell: bash
-        run: |
-          mkdir -p release-files
-          find release-artifacts -type f \( \
-            -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' -o \
-            -name '*.exe' -o -name '*.dmg' -o -name '*.tar.gz' -o \
-            -name 'p2pstud-*' -o -name 'anchor-*' \
-          \) -exec cp {} release-files/ \;
-          (cd release-files && sha256sum * > SHA256SUMS.txt)
-
-      - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-path: 'release-files/*'
-
       - name: Determine Release Tag
         id: release_tag
         shell: bash
@@ -159,6 +143,26 @@ jobs:
           else
             echo "should_release=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Collect release assets and generate SHA256SUMS.txt
+        if: steps.release_tag.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          mkdir -p release-files
+          find release-artifacts -type f \( \
+            -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' -o \
+            -name '*.exe' -o -name '*.dmg' -o -name '*.tar.gz' -o \
+            -name 'p2pstud-*' -o -name 'anchor-*' \
+          \) -exec cp {} release-files/ \;
+          if [ -n "$(ls -A release-files)" ]; then
+            (cd release-files && sha256sum * > SHA256SUMS.txt)
+          fi
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        if: steps.release_tag.outputs.should_release == 'true'
+        with:
+          subject-path: 'release-files/*'
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

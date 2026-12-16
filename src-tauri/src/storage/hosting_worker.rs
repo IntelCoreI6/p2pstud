@@ -188,6 +188,7 @@ pub async fn run_hosting_fill_pass(
 
         for seeder in candidate_seeders {
             if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
+                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, db, seeder_id).await;
                 let downloader = engine.store.downloader(&engine.endpoint);
                 if matches!(
                     tokio::time::timeout(

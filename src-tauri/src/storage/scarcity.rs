@@ -259,6 +259,7 @@ pub fn spawn_scarcity_worker(
             // and measure actual stored bytes from FsStore status rather than trusting catalog size_bytes.
             let download_res = async {
                 let start_time = tokio::time::Instant::now();
+                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &db, seeder_node_id).await;
                 let downloader = engine.store.downloader(&engine.endpoint);
                 tokio::time::timeout(
                     Duration::from_secs(120),

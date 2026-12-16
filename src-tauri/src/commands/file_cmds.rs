@@ -367,6 +367,7 @@ pub async fn read_file_bytes(
                     if let Some(owner) = &rec.owner_node_id {
                         if !crate::storage::db::is_matching_node_id(owner, &my_node_id) {
                             if let Ok(owner_id) = owner.parse::<iroh::EndpointId>() {
+                                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, owner_id).await;
                                 let downloader = engine.store.downloader(&engine.endpoint);
                                 if downloader.download(parsed_hash, vec![owner_id]).await.is_ok()
                                     && engine.store.blobs().get_bytes(parsed_hash).await.is_ok()
@@ -398,6 +399,7 @@ pub async fn read_file_bytes(
 
                 for seeder in seeders {
                     if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
+                        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, seeder_id).await;
                         let downloader = engine.store.downloader(&engine.endpoint);
                         if downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
                             && engine.store.blobs().get_bytes(parsed_hash).await.is_ok()
@@ -1122,8 +1124,9 @@ pub async fn export_file(
     std::fs::write(&target, safe_data)
         .map_err(|e| format!("failed to write destination file '{}': {e}", target.display()))?;
 
-    // SECURITY (AUDIT-33): Fail closed on Windows if Mark-of-the-Web cannot be attached.
-    if let Err(e) = attach_windows_zone_identifier(&target) {
+    // SECURITY (AUDIT-33): Attach Mark-of-the-Web; allow FAT32/exFAT USB drives that do not
+    // support NTFS Alternate Data Streams while still failing closed on unexpected I/O errors.
+    if let Err(e) = attach_windows_zone_identifier_export(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(format!("Security restriction: {e}. Exported file removed."));
     }
@@ -1194,17 +1197,20 @@ async fn fetch_blob_from_peers(
     hash: &str,
     parsed_hash: iroh_blobs::Hash,
 ) -> Result<Vec<u8>, String> {
-    let engine_guard = state.engine.read().await;
-    let engine = engine_guard.as_ref().ok_or_else(|| {
-        "File is not stored in local offline cache and the peer network is currently disconnected."
-            .to_string()
-    })?;
+    let engine = {
+        let engine_guard = state.engine.read().await;
+        engine_guard.as_ref().cloned().ok_or_else(|| {
+            "File is not stored in local offline cache and the peer network is currently disconnected."
+                .to_string()
+        })?
+    };
     let my_node_id = engine.node_id().to_string();
     let blob_rec = get_blob(&state.db, hash).ok().flatten();
 
     if let Some(owner) = blob_rec.as_ref().and_then(|r| r.owner_node_id.clone()) {
         if !crate::storage::db::is_matching_node_id(&owner, &my_node_id) {
             if let Ok(owner_id) = owner.parse::<iroh::EndpointId>() {
+                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, owner_id).await;
                 let downloader = engine.store.downloader(&engine.endpoint);
                 if downloader
                     .download(parsed_hash, vec![owner_id])
@@ -1242,6 +1248,7 @@ async fn fetch_blob_from_peers(
 
     for seeder in seeders {
         if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
+            crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, seeder_id).await;
             let downloader = engine.store.downloader(&engine.endpoint);
             if downloader
                 .download(parsed_hash, vec![seeder_id])
@@ -1413,7 +1420,7 @@ pub async fn download_file_to_downloads(
     let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
     std::fs::write(&target, safe_data)
         .map_err(|e| format!("Failed to save '{}': {e}", target.display()))?;
-    if let Err(e) = attach_windows_zone_identifier(&target) {
+    if let Err(e) = attach_windows_zone_identifier_export(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(format!("Security restriction: {e}. Downloaded file removed."));
     }
@@ -1422,12 +1429,37 @@ pub async fn download_file_to_downloads(
 
 /// Attach Mark-of-the-Web (Zone.Identifier) on Windows so downloaded/materialized files
 /// are properly inspected and sandboxed by Windows Defender, SmartScreen, and Office Protected View.
+/// Strict variant used for `open_file_with_default_app` (always on local OS NTFS cache drive).
 pub(crate) fn attach_windows_zone_identifier(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let zone_path = format!("{}:Zone.Identifier", path.display());
         std::fs::write(&zone_path, "[ZoneTransfer]\r\nZoneId=3\r\n")
             .map_err(|e| format!("Failed to attach Windows Mark-of-the-Web: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = path;
+    Ok(())
+}
+
+/// Export/download variant of `attach_windows_zone_identifier`: tolerates non-NTFS filesystems
+/// (FAT32/exFAT USB drives and SD cards) where NTFS Alternate Data Streams are unsupported
+/// (Windows error codes 1, 50, 123), while still failing closed on unexpected I/O errors.
+pub(crate) fn attach_windows_zone_identifier_export(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let zone_path = format!("{}:Zone.Identifier", path.display());
+        if let Err(e) = std::fs::write(&zone_path, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            if matches!(e.raw_os_error(), Some(1) | Some(50) | Some(123)) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Destination filesystem does not support NTFS Zone.Identifier ADS (e.g. FAT32/exFAT); skipping MotW"
+                );
+                return Ok(());
+            }
+            return Err(format!("Failed to attach Windows Mark-of-the-Web: {e}"));
+        }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = path;
@@ -1582,7 +1614,8 @@ pub async fn open_file_with_default_app(
         .map_err(|e| format!("Failed to create preview cache: {e}"))?;
 
     let fallback = format!("{hash_prefix}-file");
-    let name = safe_file_name(&db_name, &fallback);
+    // Replace commas in preview filename so Windows `explorer.exe` never parses `,` as an option delimiter.
+    let name = safe_file_name(&db_name, &fallback).replace(',', "_");
     let target = preview_dir.join(&name);
 
     // SECURITY (AUDIT-08): Strict allowlist of safe document/media extensions only.
@@ -1605,7 +1638,10 @@ pub async fn open_file_with_default_app(
         return Err(format!("Security restriction: {e}. Refusing to launch unmarked file."));
     }
 
-    let target_str = target.to_string_lossy().to_string();
+    let target_str = target
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
 
     #[cfg(target_os = "windows")]
     let mut opener = {

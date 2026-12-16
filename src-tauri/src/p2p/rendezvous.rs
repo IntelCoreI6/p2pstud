@@ -51,14 +51,11 @@ impl RendezvousAnnouncement {
     }
 
     /// Verify the Ed25519 signature of the announcing node bound to `topic` (VULN-04, AUDIT-60).
-    pub fn verify_for_topic(&self, topic: &str) -> bool {
+    /// Also accepts legacy v1 signature format ONLY when `allow_legacy_open_v1` is true (public open swarm).
+    pub fn verify_for_topic_compat(&self, topic: &str, allow_legacy_open_v1: bool) -> bool {
         let Ok(pk) = self.node_id.parse::<iroh::PublicKey>() else {
             return false;
         };
-        let payload = format!(
-            "p2pstud-rendezvous-v2:{}:{}:{}:{}",
-            topic, self.node_id, self.ticket, self.timestamp
-        );
         let Ok(sig_bytes) = hex::decode(&self.signature) else {
             return false;
         };
@@ -68,7 +65,23 @@ impl RendezvousAnnouncement {
         let mut arr = [0u8; 64];
         arr.copy_from_slice(&sig_bytes);
         let sig = iroh::Signature::from_bytes(&arr);
-        pk.verify(payload.as_bytes(), &sig).is_ok()
+        let payload_v2 = format!(
+            "p2pstud-rendezvous-v2:{}:{}:{}:{}",
+            topic, self.node_id, self.ticket, self.timestamp
+        );
+        if pk.verify(payload_v2.as_bytes(), &sig).is_ok() {
+            return true;
+        }
+        if allow_legacy_open_v1 {
+            let payload_v1 = format!("{}:{}:{}", self.node_id, self.ticket, self.timestamp);
+            return pk.verify(payload_v1.as_bytes(), &sig).is_ok();
+        }
+        false
+    }
+
+    /// Verify the Ed25519 signature of the announcing node bound to `topic` (strict v2).
+    pub fn verify_for_topic(&self, topic: &str) -> bool {
+        self.verify_for_topic_compat(topic, false)
     }
 
     /// Verify the Ed25519 signature of the announcing node (default domain).
@@ -127,39 +140,58 @@ pub fn obfuscate_ticket(ticket: &str, secret: &str) -> String {
 }
 
 /// Decrypt and authenticate a ticket payload (AUDIT-42).
+/// Private swarms strictly require `v2:` authenticated encryption.
+/// On the public open swarm (`secret.trim().is_empty()`), legacy v1 XOR tickets are accepted
+/// during transition so <= v0.1.61 open-swarm peers remain discoverable.
 pub fn deobfuscate_ticket(encoded: &str, secret: &str) -> Option<String> {
-    let hex_part = encoded.strip_prefix("v2:")?;
-    let raw = hex::decode(hex_part).ok()?;
-    if raw.len() < 24 + 32 {
-        return None;
+    if let Some(hex_part) = encoded.strip_prefix("v2:") {
+        let raw = hex::decode(hex_part).ok()?;
+        if raw.len() < 24 + 32 {
+            return None;
+        }
+        let (nonce, rest) = raw.split_at(24);
+        let (ciphertext, tag_slice) = rest.split_at(rest.len() - 32);
+        let mut tag_arr = [0u8; 32];
+        tag_arr.copy_from_slice(tag_slice);
+        let expected_tag = blake3::Hash::from_bytes(tag_arr);
+
+        let (enc_key, mac_key) = derive_ticket_keys(secret);
+        let mut mac = blake3::Hasher::new_keyed(&mac_key);
+        mac.update(nonce);
+        mac.update(ciphertext);
+        let computed_tag = mac.finalize();
+        // blake3::Hash PartialEq is constant-time.
+        if computed_tag != expected_tag {
+            return None;
+        }
+
+        let mut keystream = vec![0u8; ciphertext.len()];
+        let mut xof = blake3::Hasher::new_keyed(&enc_key);
+        xof.update(nonce);
+        xof.finalize_xof().fill(&mut keystream);
+
+        let plaintext: Vec<u8> = ciphertext
+            .iter()
+            .zip(keystream.iter())
+            .map(|(&c, &k)| c ^ k)
+            .collect();
+        return String::from_utf8(plaintext).ok();
     }
-    let (nonce, rest) = raw.split_at(24);
-    let (ciphertext, tag_slice) = rest.split_at(rest.len() - 32);
-    let mut tag_arr = [0u8; 32];
-    tag_arr.copy_from_slice(tag_slice);
-    let expected_tag = blake3::Hash::from_bytes(tag_arr);
 
-    let (enc_key, mac_key) = derive_ticket_keys(secret);
-    let mut mac = blake3::Hasher::new_keyed(&mac_key);
-    mac.update(nonce);
-    mac.update(ciphertext);
-    let computed_tag = mac.finalize();
-    // blake3::Hash PartialEq is constant-time.
-    if computed_tag != expected_tag {
-        return None;
+    // Legacy v1 compatibility ONLY for public open swarm (never for private swarms)
+    if secret.trim().is_empty() {
+        let masked = hex::decode(encoded).ok()?;
+        let key = iroh_blobs::Hash::new(b"p2pstud-open-ticket-v1");
+        let key_bytes = key.as_bytes();
+        let bytes: Vec<u8> = masked
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
+            .collect();
+        return String::from_utf8(bytes).ok();
     }
 
-    let mut keystream = vec![0u8; ciphertext.len()];
-    let mut xof = blake3::Hasher::new_keyed(&enc_key);
-    xof.update(nonce);
-    xof.finalize_xof().fill(&mut keystream);
-
-    let plaintext: Vec<u8> = ciphertext
-        .iter()
-        .zip(keystream.iter())
-        .map(|(&c, &k)| c ^ k)
-        .collect();
-    String::from_utf8(plaintext).ok()
+    None
 }
 
 /// Derive a deterministic, opaque rendezvous topic string from the swarm passphrase.
@@ -385,7 +417,8 @@ pub async fn run_rendezvous_cycle(
                                             // SECURITY (AUDIT-31 & AUDIT-60): Verify cryptographic signature bound to
                                             // `topic` BEFORE inserting into `seen_peers` so forged announcements cannot
                                             // eclipse legitimate peers in the same poll cycle.
-                                            if !peer.verify_for_topic(&topic) {
+                                            let is_open_swarm = secret.trim().is_empty();
+                                            if !peer.verify_for_topic_compat(&topic, is_open_swarm) {
                                                 tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid signature");
                                                 continue;
                                             }

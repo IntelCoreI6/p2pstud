@@ -244,8 +244,7 @@ export function NetworkSettings() {
       setNetworkSecret(secret);
       await fetchDatabases();
       await loadNetworkInfo();
-      const targetMeta = databases.find((d) => d.network_secret === secret);
-      const safeLabel = secret ? (targetMeta?.display_name || 'Private Network') : 'Default Open Network';
+      const safeLabel = secret ? 'Private Network' : 'Default Open Network';
       alert(`Switched active network to: ${safeLabel}`);
     } catch (err) {
       alert(`Failed to switch network: ${err}`);
@@ -857,13 +856,22 @@ export function NetworkSettings() {
 
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-gray-700">Destination Network Passphrase</label>
-              <input
-                type="password"
-                placeholder="Enter target network secret (or leave blank for Default Open Network)"
-                value={transferTarget}
-                onChange={(e) => setTransferTarget(e.target.value)}
-                className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="relative">
+                <input
+                  type={showSecret ? 'text' : 'password'}
+                  placeholder="Enter target network secret (or leave blank for Default Open Network)"
+                  value={transferTarget}
+                  onChange={(e) => setTransferTarget(e.target.value)}
+                  className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-14 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSecret((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-500 hover:text-gray-700 cursor-pointer"
+                >
+                  {showSecret ? 'Hide' : 'Show'}
+                </button>
+              </div>
             </div>
 
             {transferSummary && (

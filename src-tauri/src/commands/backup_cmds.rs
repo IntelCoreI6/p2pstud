@@ -520,7 +520,7 @@ pub async fn export_folder_zip(
     .await
     .map_err(|e| format!("ZIP finalize worker failed: {e}"))??;
 
-    if let Err(e) = crate::commands::file_cmds::attach_windows_zone_identifier(&dest) {
+    if let Err(e) = crate::commands::file_cmds::attach_windows_zone_identifier_export(&dest) {
         let _ = std::fs::remove_file(&dest);
         return Err(format!("Security restriction: {e}. Exported ZIP removed."));
     }
@@ -1080,6 +1080,16 @@ pub async fn check_app_update(force: Option<bool>, _app: AppHandle, state: State
 /// Download application update installer from GitHub releases to disk with real-time progress.
 #[tauri::command]
 pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    // SECURITY (AUDIT-22): Check for pinned release-signing key BEFORE downloading the installer
+    // so unsigned builds fail fast without wasting bandwidth.
+    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
+        clear_staged_update_settings(&state.db);
+        return Err(
+            "In-app auto-update is disabled in this build because no pinned release-signing key (P2PSTUD_RELEASE_SIGNING_PUBKEY) is embedded. Please download the latest release manually from GitHub Releases."
+                .to_string(),
+        );
+    };
+
     let download_url = state
         .db
         .get_setting("update_download_url")
@@ -1230,15 +1240,6 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
 
     // SECURITY (AUDIT-22): Require cryptographic Ed25519 release signature verification
     // against the pinned publisher public key embedded in the binary (fail closed).
-    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
-        let _ = tokio::fs::remove_file(&dest_path).await;
-        clear_staged_update_settings(&state.db);
-        return Err(
-            "Security restriction: This build has no pinned release-signing public key (P2PSTUD_RELEASE_SIGNING_PUBKEY). Refusing to stage an unsigned update; please update manually from GitHub Releases."
-                .to_string(),
-        );
-    };
-
     let sig_url_str = format!("{validated_url}.sig");
     let sig_url = validate_update_download_url(&sig_url_str)?;
     let sig_resp = client

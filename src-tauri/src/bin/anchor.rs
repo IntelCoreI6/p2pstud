@@ -40,6 +40,11 @@ struct Args {
     #[arg(long, default_value_t = 443)]
     relay_port: u16,
 
+    /// Bind IP address for the embedded relay when `--allow-insecure-http-relay` is used.
+    /// Defaults to `127.0.0.1` (reverse proxy on same host); set `0.0.0.0` in Docker bridge setups.
+    #[arg(long, default_value = "127.0.0.1")]
+    relay_bind_addr: String,
+
     /// Directory containing TLS cert (fullchain.pem) and key (privkey.pem).
     #[allow(dead_code)]
     #[arg(long, default_value = "/etc/letsencrypt/live/relay.yourcampus.org")]
@@ -201,10 +206,10 @@ async fn start_relay_server(args: &Args) -> Result<Option<iroh_relay::server::Se
         );
     }
 
-    let addr: SocketAddr = format!("127.0.0.1:{}", args.relay_port).parse()?;
+    let addr: SocketAddr = format!("{}:{}", args.relay_bind_addr.trim(), args.relay_port).parse()?;
     tracing::warn!(
         relay_addr = %addr,
-        "Starting embedded HTTP relay bound to localhost (put TLS reverse proxy in front)"
+        "Starting embedded HTTP relay (put TLS reverse proxy in front)"
     );
 
     let mut relay_cfg = iroh_relay::server::RelayConfig::new(addr);

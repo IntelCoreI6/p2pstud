@@ -300,6 +300,22 @@ pub async fn update_app_settings(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let valid_relay = validate_relay_setting(&settings.relay_url)?;
+
+    // SECURITY (AUDIT-51): Switch network database FIRST so all settings below
+    // (relay_url, cache_limit_bytes, full_mirror, onboarding_complete, etc.) are persisted
+    // consistently into the newly active network database rather than split across DBs.
+    let requested_secret = settings.network_secret.trim();
+    if requested_secret != state.db.active_network_secret() {
+        state
+            .db
+            .switch_network(requested_secret)
+            .map_err(|e| e.to_string())?;
+        let mut guard = state.engine.write().await;
+        if let Some(engine) = guard.as_mut() {
+            engine.update_network_alpn(state.db.clone());
+        }
+    }
+
     state
         .db
         .set_setting("relay_url", &valid_relay)
@@ -317,20 +333,6 @@ pub async fn update_app_settings(
         .db
         .set_setting("full_mirror", &settings.full_mirror.to_string())
         .map_err(|e| e.to_string())?;
-
-    // SECURITY (AUDIT-51): Never mutate `network_secret` in-place inside a different network's DB.
-    // Delegate network switches cleanly through `switch_network` + `update_network_alpn`.
-    let requested_secret = settings.network_secret.trim();
-    if requested_secret != state.db.active_network_secret() {
-        state
-            .db
-            .switch_network(requested_secret)
-            .map_err(|e| e.to_string())?;
-        let mut guard = state.engine.write().await;
-        if let Some(engine) = guard.as_mut() {
-            engine.update_network_alpn(state.db.clone());
-        }
-    }
 
     if let Some(ref ob) = settings.onboarding_complete {
         state

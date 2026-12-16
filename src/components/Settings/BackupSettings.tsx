@@ -19,7 +19,7 @@ export function BackupSettings() {
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [isSuccess, setIsSuccess] = useState<boolean>(false);
-  const [destPath, setDestPath] = useState<string>('p2pstud-backup.zip');
+  const [destPath, setDestPath] = useState<string>('');
 
   // Restore states
   const [restorePath, setRestorePath] = useState<string>('');
@@ -80,9 +80,20 @@ export function BackupSettings() {
     setIsExporting(true);
     setExportMessage(null);
     try {
-      const savedPath = await invoke<string>('export_app_backup', { destPath });
+      let targetPath = destPath.trim();
+      if (!targetPath) {
+        const chosen = await invoke<string | null>('pick_backup_save_dialog');
+        if (!chosen) {
+          return;
+        }
+        targetPath = chosen;
+        setDestPath(chosen);
+      }
+      const savedPath = await invoke<string>('export_app_backup', { destPath: targetPath });
       setExportMessage(`Backup successfully saved to: ${savedPath}`);
       setIsSuccess(true);
+      // Clear consumed one-shot picker approval so a repeat export opens a fresh native save dialog.
+      setDestPath('');
     } catch (err) {
       setExportMessage(`Export failed: ${String(err)}`);
       setIsSuccess(false);
@@ -118,6 +129,7 @@ export function BackupSettings() {
       const msg = await invoke<string>('restore_app_backup', { filePath: restorePath.trim() });
       setRestoreMessage(msg);
       setRestoreSuccess(true);
+      setRestorePath('');
     } catch (err) {
       setRestoreMessage(`Restore failed: ${String(err)}`);
       setRestoreSuccess(false);
@@ -287,10 +299,10 @@ export function BackupSettings() {
           <div className="flex gap-2">
             <input
               type="text"
+              readOnly
               value={destPath}
-              onChange={(e) => setDestPath(e.target.value)}
-              placeholder="e.g. D:\Backups\p2pstud-backup.zip"
-              className="flex-1 bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs font-mono"
+              placeholder="Click Browse or Export Backup to choose save location..."
+              className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
             />
             <button
               onClick={handleBrowseExportPath}
@@ -302,7 +314,7 @@ export function BackupSettings() {
             </button>
             <button
               onClick={handleExportBackup}
-              disabled={isExporting || !destPath.trim()}
+              disabled={isExporting}
               className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
@@ -346,10 +358,10 @@ export function BackupSettings() {
           <div className="flex gap-2">
             <input
               type="text"
+              readOnly
               value={restorePath}
-              onChange={(e) => setRestorePath(e.target.value)}
-              placeholder="Select a p2pstud backup ZIP archive..."
-              className="flex-1 bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs font-mono"
+              placeholder="Click Select File to choose a p2pstud backup ZIP archive..."
+              className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
             />
             <button
               onClick={handleBrowseRestorePath}

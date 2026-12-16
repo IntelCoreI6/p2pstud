@@ -10,6 +10,7 @@ interface OnboardingWizardProps {
 
 export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
   const [mode, setMode] = useState<'select' | 'simple' | 'advanced'>('select');
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const finishWizard = async (settings: {
     passphrase?: string;
@@ -52,13 +53,8 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
         await invoke('set_warn_metered', { warn: settings.warnMetered });
       }
 
-      // Persist onboarding complete flag explicitly in SQLite
-      await invoke('set_setting', {
-        key: 'onboarding_complete',
-        value: 'true',
-      });
-
-      // Also persist all current app settings in one go
+      setSaveError(null);
+      // Persist all current app settings in one go (switches network DB first, validates relay URL)
       await invoke('update_app_settings', {
         settings: {
           relay_url: settings.relayUrl || 'https://euc1-1.relay.n0.iroh.link/',
@@ -71,16 +67,21 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
           warn_metered: settings.warnMetered !== undefined ? settings.warnMetered : true,
         },
       });
+      onComplete();
     } catch (err) {
       console.error('Failed to save onboarding settings:', err);
-    } finally {
-      onComplete();
+      setSaveError(`Could not save settings: ${String(err)}`);
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/95 flex items-center justify-center p-4 backdrop-blur-md">
       <div className="w-full max-w-lg bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-6 space-y-6">
+        {saveError && (
+          <div className="p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs text-red-200">
+            {saveError}
+          </div>
+        )}
         {mode === 'select' && (
           <div className="space-y-6 text-center">
             <div className="w-14 h-14 bg-blue-600/10 text-blue-400 rounded-2xl flex items-center justify-center mx-auto border border-blue-500/20 shadow-inner">

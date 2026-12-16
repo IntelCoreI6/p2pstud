@@ -1130,12 +1130,15 @@ export default function App() {
 
     const quarantined = selectedFiles.filter((f) => Boolean(f.is_quarantined));
     const safeCandidates = selectedFiles.filter((f) => !f.is_quarantined);
-    if (quarantined.length > 0) {
-      setToastMessage(
-        `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`
-      );
+    if (safeCandidates.length === 0) {
+      if (quarantined.length > 0) {
+        setToastMessage(
+          `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`
+        );
+        setTimeout(() => setToastMessage(null), 5000);
+      }
+      return;
     }
-    if (safeCandidates.length === 0) return;
 
     const dangerous = safeCandidates.filter((f) => isDangerousFile(f.name || ''));
     if (dangerous.length > 0) {
@@ -1150,7 +1153,9 @@ export default function App() {
       if (!ok) return;
     }
 
-    setToastMessage(`Starting download of ${safeCandidates.length} file(s)...`);
+    const skipSuffix =
+      quarantined.length > 0 ? ` (skipped ${quarantined.length} quarantined)` : '';
+    setToastMessage(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`);
     for (const file of safeCandidates) {
       await handleDownload(file.hash);
     }

@@ -743,6 +743,7 @@ impl ProtocolHandler for CatalogSyncHandler {
                             // SECURITY (AUDIT-43): Register peer only after a valid SyncMessage is parsed
                             // on the active sync ALPN (prevents empty-connection Sybil eviction).
                             register_active_peer(remote_id);
+                            record_authenticated_swarm_peer(remote_id);
                             if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                 if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                     let len = reply_bytes.len() as u64;
@@ -771,6 +772,30 @@ fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 }
 
 static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<iroh::EndpointId>> = std::sync::RwLock::new(Vec::new());
+
+/// Dedicated bounded LRU map of peers authenticated on the active swarm `sync_alpn`.
+/// Kept separate from `ACTIVE_SWARM_PEERS` (max 128 broadcast list) so transient broadcast
+/// timeouts or >128-peer swarms never lock out legitimate private-swarm blob downloads.
+type AuthPeerMap = std::collections::HashMap<iroh::EndpointId, std::time::Instant>;
+
+fn authenticated_swarm_peers() -> &'static std::sync::RwLock<AuthPeerMap> {
+    static AUTH_PEERS: std::sync::OnceLock<std::sync::RwLock<AuthPeerMap>> =
+        std::sync::OnceLock::new();
+    AUTH_PEERS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub fn record_authenticated_swarm_peer(peer_id: iroh::EndpointId) {
+    const MAX_AUTHENTICATED_PEERS: usize = 2048;
+    if let Ok(mut lock) = authenticated_swarm_peers().write() {
+        let now = std::time::Instant::now();
+        if !lock.contains_key(&peer_id) && lock.len() >= MAX_AUTHENTICATED_PEERS {
+            if let Some(oldest) = lock.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) {
+                lock.remove(&oldest);
+            }
+        }
+        lock.insert(peer_id, now);
+    }
+}
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
 
@@ -838,20 +863,68 @@ pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
     }
 }
 
-/// Clear all registered active swarm peers (called on network switch, AUDIT-27).
+/// Clear all registered active & authenticated swarm peers (called on network switch, AUDIT-27).
 pub fn clear_active_peers() {
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
+        lock.clear();
+    }
+    if let Ok(mut lock) = authenticated_swarm_peers().write() {
         lock.clear();
     }
 }
 
 /// Check whether `peer_id` has authenticated on the active swarm sync ALPN (AUDIT-27).
 pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
+    if let Ok(lock) = authenticated_swarm_peers().read() {
+        if lock.contains_key(&peer_id) {
+            return true;
+        }
+    }
     if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
         lock.contains(&peer_id)
     } else {
         false
     }
+}
+
+/// On private swarms (`network_secret` set), perform a lightweight `NodeAnnounce` handshake
+/// over the active private `sync_alpn` before dialing `iroh_blobs::ALPN`, so the remote peer's
+/// `GuardedBlobsProtocol` recognizes us even for transitive seeders or after a peer restart.
+pub async fn ensure_private_swarm_auth(
+    endpoint: &Endpoint,
+    db: &Database,
+    peer_id: iroh::EndpointId,
+) {
+    let alpn = get_sync_alpn(db);
+    if alpn == DEFAULT_SYNC_ALPN {
+        return;
+    }
+    let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr(
+        db,
+        EndpointAddr::from(peer_id),
+        endpoint.addr().relay_urls().cloned(),
+    );
+    let handshake_timeout = std::time::Duration::from_secs(5);
+    let my_node_id = endpoint.id().to_string();
+    let my_version = env!("CARGO_PKG_VERSION").to_string();
+    let _ = tokio::time::timeout(handshake_timeout, async move {
+        if let Ok(conn) = endpoint.connect(peer_addr, &alpn).await {
+            record_authenticated_swarm_peer(peer_id);
+            if let Ok((mut send, mut recv)) = conn.open_bi().await {
+                let msg = SyncMessage::NodeAnnounce {
+                    node_id: my_node_id,
+                    app_version: my_version,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&msg) {
+                    let _ = send.write_all(&bytes).await;
+                    let _ = send.finish();
+                    // Wait briefly for remote CatalogSyncHandler to parse NodeAnnounce & register us
+                    let _ = recv.read_to_end(16 * 1024).await;
+                }
+            }
+        }
+    })
+    .await;
 }
 
 /// Rate limit incoming blob connections per peer (AUDIT-27).
@@ -890,6 +963,7 @@ pub async fn sync_catalog_with_peer(
     let connection = match tokio::time::timeout(connect_timeout, endpoint.connect(peer_addr.clone(), &alpn)).await {
         Ok(Ok(c)) => {
             register_active_peer(peer_addr.id);
+            record_authenticated_swarm_peer(peer_addr.id);
             c
         }
         Ok(Err(e)) => {
