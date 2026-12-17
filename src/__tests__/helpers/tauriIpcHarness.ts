@@ -105,7 +105,6 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
     full_mirror: false,
     network_secret: '',
     onboarding_complete: 'true',
-    network_profile_override: 'auto',
     bandwidth_cap: '512kb',
     pause_on_battery: true,
     battery_mode: 'pause',
@@ -256,9 +255,7 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
       }
 
       case 'set_cache_limit': {
-        if (typeof args.limitBytes === 'number') {
-          state.settings.cache_limit_bytes = args.limitBytes;
-        } else if (typeof args.bytes === 'number') {
+        if (typeof args.bytes === 'number') {
           state.settings.cache_limit_bytes = args.bytes;
         }
         if (args.fullMirror !== undefined) {
@@ -269,7 +266,6 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
 
       case 'set_network_profile_override': {
         const profile = String(args.profile ?? 'auto');
-        state.settings.network_profile_override = profile;
         state.networkProfile.override_active = profile === 'auto' ? null : profile;
         recomputeEffectiveProfile();
         return undefined;
