@@ -106,17 +106,11 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
     network_secret: '',
     onboarding_complete: 'true',
     bandwidth_cap: '512kb',
-    pause_on_battery: true,
     battery_mode: 'pause',
     warn_metered: true,
     auto_host_public_files: false,
     ...options.settings,
   };
-
-  // Preserve explicit undefined for battery_mode when testing legacy migration
-  if (options.settings && 'battery_mode' in options.settings) {
-    initialSettings.battery_mode = options.settings.battery_mode;
-  }
 
   const initialDatabases: NetworkDatabaseInfo[] = options.databases
     ? clone(options.databases)
@@ -276,17 +270,9 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         return undefined;
       }
 
-      case 'set_pause_on_battery': {
-        const pause = Boolean(args.pause);
-        state.settings.pause_on_battery = pause;
-        state.settings.battery_mode = pause ? 'pause' : 'normal';
-        return undefined;
-      }
-
       case 'set_battery_mode': {
         const mode = String(args.mode ?? 'pause') as BatteryMode;
         state.settings.battery_mode = mode;
-        state.settings.pause_on_battery = mode === 'pause';
         return undefined;
       }
 
