@@ -3,6 +3,7 @@ import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react
 import { UploadItem } from '../../types';
 import { formatBytes } from '../../utils/formatters';
 import { DisclosureHeader } from '../ui/DisclosureHeader';
+import { IconButton } from '../ui';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
@@ -33,15 +34,14 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
         onToggle={() => setIsCollapsed((prev) => !prev)}
         toggleTitle={isCollapsed ? 'Expand upload queue' : 'Collapse upload queue'}
         actions={
-          <button
-            type="button"
+          <IconButton
+            label="Dismiss all uploads"
+            title="Dismiss all"
             onClick={onClearAll}
             className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-1 focus-visible:ring-offset-gray-900"
-            aria-label="Dismiss all uploads"
-            title="Dismiss all"
           >
             <X className="w-4 h-4" />
-          </button>
+          </IconButton>
         }
       >
         <span className="relative shrink-0">
@@ -96,15 +96,14 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                   <span className="text-[10px] text-fg-muted font-mono">
                     {formatBytes(item.size_bytes)}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => onDismiss(item.id)}
-                    className="text-fg-icon hover:text-gray-600 p-0.5 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                    aria-label={`Dismiss ${item.name}`}
+                  <IconButton
+                    label={`Dismiss ${item.name}`}
                     title="Dismiss"
+                    onClick={() => onDismiss(item.id)}
+                    className="text-fg-icon hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     <X className="w-3.5 h-3.5" />
-                  </button>
+                  </IconButton>
                 </div>
               </div>
 
