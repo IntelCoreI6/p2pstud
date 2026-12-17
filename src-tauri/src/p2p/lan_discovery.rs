@@ -165,6 +165,16 @@ pub fn start_lan_discovery(
                                 continue;
                             }
 
+                            let Ok(parsed_peer_id) = peer.node_id.parse::<iroh::EndpointId>() else {
+                                continue;
+                            };
+                            if !crate::p2p::sync::is_peer_sync_due(
+                                parsed_peer_id,
+                                crate::p2p::sync::DEFAULT_PEER_SYNC_COOLDOWN,
+                            ) {
+                                continue;
+                            }
+
                             // Bound cooldown map size
                             if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
                                 peer_cooldowns.retain(|_, t| now_inst.duration_since(*t) < LAN_DIAL_COOLDOWN);
