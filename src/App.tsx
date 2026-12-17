@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { 
   FolderGit2, 
   Settings, 
@@ -34,6 +34,8 @@ import {
 import { useStorageStats } from './hooks/useStorageStats';
 import { usePeerStatus } from './hooks/usePeerStatus';
 import { useConnectionStatus } from './hooks/useConnectionStatus';
+import { useInterval } from './hooks/useInterval';
+import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './utils/equality';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
@@ -149,8 +151,17 @@ export default function App() {
   const [isVerifyingQuit, setIsVerifyingQuit] = useState<boolean>(false);
 
   const { stats, refetch: refetchStats } = useStorageStats();
-  const { nodeId } = usePeerStatus();
+  const { nodeId } = usePeerStatus(3000, { pollPeers: false });
   const { isOnline, relayConnected, relayUrl, disconnectReason } = useConnectionStatus();
+
+  const filesRef = useRef<FileEntry[]>(files);
+  filesRef.current = files;
+  const customFoldersRef = useRef<string[]>(customFolders);
+  customFoldersRef.current = customFolders;
+  const selectedHashesRef = useRef<string[]>(selectedHashes);
+  selectedHashesRef.current = selectedHashes;
+  const networkProfileRef = useRef<NetworkProfileInfo | null>(networkProfile);
+  networkProfileRef.current = networkProfile;
 
   // Save custom quick filters to localStorage
   useEffect(() => {
@@ -251,6 +262,7 @@ export default function App() {
 
     // Automatically check for application updates on startup & periodically
     const checkForUpdates = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const update = await invoke<UpdateInfo>('check_app_update', { force: false });
         // The backend clears stale pending state, so mirror both fields directly.
@@ -272,26 +284,29 @@ export default function App() {
   }, []);
 
   // Fetch network profile
-  const refreshNetworkProfile = async () => {
+  const refreshNetworkProfile = useCallback(async () => {
     try {
       const profile = await invoke<NetworkProfileInfo>('get_network_profile');
-      setNetworkProfile(profile);
+      if (!areShallowEqual(networkProfileRef.current, profile)) {
+        networkProfileRef.current = profile;
+        setNetworkProfile(profile);
+      }
     } catch (err) {
       console.warn('Failed to load network profile:', err);
     }
-  };
+  }, []);
 
   useEffect(() => {
     refreshNetworkProfile();
-    // Low-frequency safety poll (60s) and immediate refresh on window focus
-    const interval = setInterval(refreshNetworkProfile, 60000);
     const onFocus = () => refreshNetworkProfile();
     window.addEventListener('focus', onFocus);
     return () => {
-      clearInterval(interval);
       window.removeEventListener('focus', onFocus);
     };
-  }, []);
+  }, [refreshNetworkProfile]);
+
+  // Low-frequency safety poll (60s), paused when hidden
+  useInterval(refreshNetworkProfile, 60000);
 
   // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication, quarantine)
   useEffect(() => {
@@ -419,7 +434,7 @@ export default function App() {
     };
   }, []);
 
-  const loadWorkspaceFiles = async () => {
+  const loadWorkspaceFiles = useCallback(async () => {
     try {
       const records = await invoke<BlobRecord[]>('list_files');
       if (records) {
@@ -443,36 +458,49 @@ export default function App() {
           net_rating: r.net_rating ?? 0,
           is_starred: r.is_starred ?? false,
         }));
-        setFiles(mapped);
+        if (!areFileEntriesEqual(filesRef.current, mapped)) {
+          filesRef.current = mapped;
+          setFiles(mapped);
+        }
         // Drop stale selections for rows that vanished from the catalog.
-        const existingHashes = new Set(mapped.map((r) => r.hash));
-        setSelectedHashes((prev) => prev.filter((h) => existingHashes.has(h)));
+        if (selectedHashesRef.current.length > 0) {
+          const existingHashes = new Set(mapped.map((r) => r.hash));
+          if (selectedHashesRef.current.some((h) => !existingHashes.has(h))) {
+            setSelectedHashes((prev) => {
+              const next = prev.filter((h) => existingHashes.has(h));
+              return next.length === prev.length ? prev : next;
+            });
+          }
+        }
       }
     } catch (err) {
       console.warn('Failed to fetch workspace files:', err);
     }
-  };
+  }, []);
 
-  const loadWorkspaceFolders = async () => {
+  const loadWorkspaceFolders = useCallback(async () => {
     try {
       const folders = await invoke<string[]>('list_folders');
-      if (folders && Array.isArray(folders)) {
+      if (folders && Array.isArray(folders) && !areStringArraysEqual(customFoldersRef.current, folders)) {
+        customFoldersRef.current = folders;
         setCustomFolders(folders);
       }
     } catch (err) {
       console.warn('Failed to fetch workspace folders:', err);
     }
-  };
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    await Promise.all([loadWorkspaceFiles(), loadWorkspaceFolders()]);
+  }, [loadWorkspaceFiles, loadWorkspaceFolders]);
 
   useEffect(() => {
-    loadWorkspaceFiles();
-    loadWorkspaceFolders();
-    const interval = setInterval(() => {
-      loadWorkspaceFiles();
-      loadWorkspaceFolders();
-    }, 2000);
-    return () => clearInterval(interval);
-  }, []);
+    if (currentView === 'explorer') {
+      refreshWorkspace();
+    }
+  }, [currentView, refreshWorkspace]);
+
+  useInterval(refreshWorkspace, currentView === 'explorer' ? 2000 : null);
 
   const handleTriggerUpload = async () => {
     try {
