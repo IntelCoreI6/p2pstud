@@ -244,13 +244,6 @@ pub async fn unblock_file(hash: String, state: State<'_, AppState>) -> Result<()
         .map_err(|e| format!("failed to unblock file: {e}"))
 }
 
-/// List all locally blocked file hashes.
-#[tauri::command]
-pub async fn list_blocked_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    crate::storage::blob_tracker::list_blocked_blobs(&state.db)
-        .map_err(|e| format!("failed to list blocked files: {e}"))
-}
-
 /// List all locally blocked file records with timestamps and reasons.
 #[tauri::command]
 pub async fn list_blocked_files_detailed(
@@ -260,22 +253,54 @@ pub async fn list_blocked_files_detailed(
         .map_err(|e| format!("failed to list blocked files: {e}"))
 }
 
+fn check_read_file_access(db: &crate::storage::db::Database, hash: &str) -> Result<(), String> {
+    if crate::storage::blob_tracker::is_quarantined(db, hash).unwrap_or(false) {
+        return Err(
+            "File is quarantined by community security consensus. Reading bytes is restricted."
+                .to_string(),
+        );
+    }
+    if crate::storage::blob_tracker::is_blob_blocked(db, hash).unwrap_or(false) {
+        return Err("File is blocked by local security policy.".to_string());
+    }
+    Ok(())
+}
+
+/// Attempt to download a blob from candidate peers in order, reading the blob
+/// bytes from the local store once after a peer download succeeds.
+async fn download_blob_single_read<FDown, FutDown, FRead, FutRead>(
+    candidates: &[String],
+    mut download_from_peer: FDown,
+    mut read_blob: FRead,
+) -> Option<(bytes::Bytes, String)>
+where
+    FDown: FnMut(&str) -> FutDown,
+    FutDown: std::future::Future<Output = bool>,
+    FRead: FnMut() -> FutRead,
+    FutRead: std::future::Future<Output = Option<bytes::Bytes>>,
+{
+    for peer_id in candidates {
+        if download_from_peer(peer_id).await {
+            if let Some(bytes) = read_blob().await {
+                return Some((bytes, peer_id.clone()));
+            }
+        }
+    }
+    None
+}
+
 /// Read a file's bytes from the local iroh-blobs store, automatically downloading
 /// on-demand from connected peers/swarm if not currently cached on disk.
+///
+/// Returns raw binary bytes via Tauri v2 `tauri::ipc::Response` for files of any
+/// size, avoiding JSON integer-array serialization and chunked event emitters.
 #[tauri::command]
 pub async fn read_file_bytes(
     hash: String,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<Vec<u8>, String> {
-    const INLINE_LIMIT: u64 = 8 * 1024 * 1024; // 8 MB
-
-    if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
-        return Err("File is quarantined by community security consensus. Reading bytes is restricted.".to_string());
-    }
-    if crate::storage::blob_tracker::is_blob_blocked(&state.db, &hash).unwrap_or(false) {
-        return Err("File is blocked by local security policy.".to_string());
-    }
+) -> Result<tauri::ipc::Response, String> {
+    check_read_file_access(&state.db, &hash)?;
 
     // Update access timestamp (LRU tracking).
     let _ = touch_blob(&state.db, &hash);
@@ -288,11 +313,22 @@ pub async fn read_file_bytes(
     let local_res = {
         let engine_guard = state.engine.read().await;
         if let Some(engine) = engine_guard.as_ref() {
-            engine.store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
+            engine
+                .store
+                .blobs()
+                .get_bytes(parsed_hash)
+                .await
+                .map(Vec::from)
+                .ok()
         } else {
             let store_guard = state.store.read().await;
             if let Some(store) = store_guard.as_ref() {
-                store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
+                store
+                    .blobs()
+                    .get_bytes(parsed_hash)
+                    .await
+                    .map(Vec::from)
+                    .ok()
             } else {
                 None
             }
@@ -348,8 +384,6 @@ pub async fn read_file_bytes(
                     .ok_or_else(|| "File is not stored in local offline cache and peer network is currently disconnected.".to_string())?;
 
                 let blob_rec = get_blob(&state.db, &hash).ok().flatten();
-                let mut download_ok = false;
-                let mut successful_seeder_id: Option<String> = None;
 
                 // Track in resume queue before download starts
                 let _ = crate::storage::blob_tracker::add_or_update_resume_queue(
@@ -361,83 +395,99 @@ pub async fn read_file_bytes(
                     blob_rec.as_ref().and_then(|r| r.owner_node_id.as_deref()),
                 );
 
-                // Try the owner node first if known
+                // Try the owner node first if known, reading the blob once on success
                 let my_node_id = engine.node_id().to_string();
+                let mut owner_candidates = Vec::new();
                 if let Some(rec) = &blob_rec {
                     if let Some(owner) = &rec.owner_node_id {
                         if !crate::storage::db::is_matching_node_id(owner, &my_node_id) {
-                            if let Ok(owner_id) = owner.parse::<iroh::EndpointId>() {
-                                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, owner_id).await;
+                            owner_candidates.push(owner.clone());
+                        }
+                    }
+                }
+
+                let db_ref: &crate::storage::db::Database = &state.db;
+                let mut downloaded_result = download_blob_single_read(
+                    &owner_candidates,
+                    |peer| {
+                        let peer = peer.to_string();
+                        async move {
+                            if let Ok(owner_id) = peer.parse::<iroh::EndpointId>() {
+                                crate::p2p::sync::ensure_private_swarm_auth(
+                                    &engine.endpoint,
+                                    db_ref,
+                                    owner_id,
+                                )
+                                .await;
                                 let downloader = engine.store.downloader(&engine.endpoint);
-                                if downloader.download(parsed_hash, vec![owner_id]).await.is_ok()
-                                    && engine.store.blobs().get_bytes(parsed_hash).await.is_ok()
-                                {
-                                    download_ok = true;
-                                    successful_seeder_id = Some(owner.clone());
+                                downloader.download(parsed_hash, vec![owner_id]).await.is_ok()
+                            } else {
+                                false
+                            }
+                        }
+                    },
+                    || async { engine.store.blobs().get_bytes(parsed_hash).await.ok() },
+                )
+                .await;
+
+                // Fallback: try all other known seeders for this blob
+                if downloaded_result.is_none() {
+                    let seeders: Vec<String> = {
+                        let conn = state.db.lock();
+                        let mut list = Vec::new();
+                        if let Ok(mut stmt) = conn.prepare(
+                            "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
+                        ) {
+                            if let Ok(rows) = stmt.query_map(rusqlite::params![&hash, &my_node_id], |r| r.get(0)) {
+                                for r in rows.flatten() {
+                                    list.push(r);
                                 }
                             }
                         }
-                    }
-                }
+                        list
+                    };
 
-            // Fallback: try all other known seeders for this blob
-            if !download_ok {
-                let seeders: Vec<String> = {
-                    let conn = state.db.lock();
-                    let mut list = Vec::new();
-                    if let Ok(mut stmt) = conn.prepare(
-                        "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
-                    ) {
-                        if let Ok(rows) = stmt.query_map(rusqlite::params![&hash, &my_node_id], |r| r.get(0)) {
-                            for r in rows.flatten() {
-                                list.push(r);
+                    downloaded_result = download_blob_single_read(
+                        &seeders,
+                        |peer| {
+                            let peer = peer.to_string();
+                            async move {
+                                if let Ok(seeder_id) = peer.parse::<iroh::EndpointId>() {
+                                    crate::p2p::sync::ensure_private_swarm_auth(
+                                        &engine.endpoint,
+                                        db_ref,
+                                        seeder_id,
+                                    )
+                                    .await;
+                                    let downloader = engine.store.downloader(&engine.endpoint);
+                                    downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
+                                } else {
+                                    false
+                                }
                             }
-                        }
-                    }
-                    list
-                };
-
-                for seeder in seeders {
-                    if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
-                        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, seeder_id).await;
-                        let downloader = engine.store.downloader(&engine.endpoint);
-                        if downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
-                            && engine.store.blobs().get_bytes(parsed_hash).await.is_ok()
-                        {
-                            download_ok = true;
-                            successful_seeder_id = Some(seeder);
-                            break;
-                        }
-                    }
+                        },
+                        || async { engine.store.blobs().get_bytes(parsed_hash).await.ok() },
+                    )
+                    .await;
                 }
-            }
 
-            if !download_ok {
-                return Err(format!(
-                    "Blob '{hash}' is not cached locally and no connected peers are currently hosting it."
-                ));
-            }
+                let (downloaded, successful_seeder_id) = downloaded_result.ok_or_else(|| {
+                    format!(
+                        "Blob '{hash}' is not cached locally and no connected peers are currently hosting it."
+                    )
+                })?;
 
-            let downloaded = engine
-                .store
-                .blobs()
-                .get_bytes(parsed_hash)
-                .await
-                .map_err(|e| format!("blob read failed after swarm download: {e}"))?;
+                // The blob now exists locally, so mark it present in the catalog.
+                let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash);
 
-            // The blob now exists locally, so mark it present in the catalog.
-            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash);
+                // Record dynamic network download throughput
+                state.bandwidth.record_download(downloaded.len() as u64);
 
-            // Record dynamic network download throughput
-            state.bandwidth.record_download(downloaded.len() as u64);
+                // Remove from transfer resume queue on successful download completion
+                let _ = crate::storage::blob_tracker::remove_resume_queue(&state.db, &hash);
 
-            // Remove from transfer resume queue on successful download completion
-            let _ = crate::storage::blob_tracker::remove_resume_queue(&state.db, &hash);
-
-            // Step 41: Bilateral seeding receipt issuance
-            let my_node_id = engine.node_id().to_string();
-            if let Some(ref seeder_id) = successful_seeder_id {
-                if seeder_id != &my_node_id {
+                // Step 41: Bilateral seeding receipt issuance
+                if successful_seeder_id != my_node_id {
                     let now_unix = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
@@ -450,7 +500,7 @@ pub async fn read_file_bytes(
                             let payload = crate::p2p::sync::create_receipt_payload_for_network(
                                 &net_domain,
                                 &hash,
-                                seeder_id,
+                                &successful_seeder_id,
                                 &my_node_id,
                                 bytes_count,
                                 now_unix,
@@ -459,7 +509,7 @@ pub async fn read_file_bytes(
                             let _ = crate::storage::blob_tracker::store_seeding_receipt(
                                 &state.db,
                                 &hash,
-                                seeder_id,
+                                &successful_seeder_id,
                                 &my_node_id,
                                 bytes_count,
                                 now_unix,
@@ -471,7 +521,7 @@ pub async fn read_file_bytes(
                                 &engine.sync_alpn,
                                 SyncMessage::SeedingReceipt {
                                     hash: hash.clone(),
-                                    seeder_node_id: seeder_id.clone(),
+                                    seeder_node_id: successful_seeder_id,
                                     recipient_node_id: my_node_id.clone(),
                                     bytes_transferred: bytes_count,
                                     issued_at: now_unix,
@@ -482,71 +532,24 @@ pub async fn read_file_bytes(
                         }
                     }
                 }
+
+                // Broadcast to swarm that this node is now actively seeding this blob!
+                broadcast_catalog_event(
+                    &engine.endpoint,
+                    &engine.sync_alpn,
+                    SyncMessage::FileSeeded {
+                        hash: hash.clone(),
+                        seeder_node_id: my_node_id,
+                    },
+                )
+                .await;
+
+                Vec::from(downloaded)
             }
-
-            // Broadcast to swarm that this node is now actively seeding this blob!
-            broadcast_catalog_event(
-                &engine.endpoint,
-                &engine.sync_alpn,
-                SyncMessage::FileSeeded {
-                    hash: hash.clone(),
-                    seeder_node_id: my_node_id,
-                },
-            )
-            .await;
-
-            downloaded.to_vec()
         }
-    }
-};
+    };
 
-    if data.is_empty() {
-        // An empty file is indistinguishable from the streamed large-file path
-        // (both return an empty array), so explicitly signal completion.
-        app.emit(
-            "file-chunk-done",
-            serde_json::json!({ "hash": hash, "total": 0u64 }),
-        )
-        .map_err(|e| format!("event emit failed: {e}"))?;
-        return Ok(vec![]);
-    }
-
-    if data.len() as u64 <= INLINE_LIMIT {
-        // Small enough to return inline.
-        return Ok(data.to_vec());
-    }
-
-    // Large file: stream via events.
-    const CHUNK_SIZE: usize = 256 * 1024; // 256 KB per event
-    let total = data.len();
-    let mut offset = 0usize;
-
-    while offset < total {
-        let end = (offset + CHUNK_SIZE).min(total);
-        let chunk = &data[offset..end];
-
-        app.emit(
-            "file-chunk",
-            serde_json::json!({
-                "hash": hash,
-                "offset": offset,
-                "total": total,
-                "data": chunk,
-            }),
-        )
-        .map_err(|e| format!("event emit failed: {e}"))?;
-
-        offset = end;
-    }
-
-    // Signal completion.
-    app.emit(
-        "file-chunk-done",
-        serde_json::json!({ "hash": hash, "total": total }),
-    )
-    .map_err(|e| format!("event emit failed: {e}"))?;
-
-    Ok(vec![])
+    Ok(tauri::ipc::Response::new(data))
 }
 
 /// Save edited note content, replacing the previous revision of the file.
@@ -2601,14 +2604,6 @@ pub async fn delete_folder(
     Ok(())
 }
 
-/// Return the active transfer resume queue.
-#[tauri::command]
-pub async fn get_transfer_queue(
-    state: State<'_, AppState>,
-) -> Result<Vec<crate::storage::blob_tracker::TransferQueueItem>, String> {
-    crate::storage::blob_tracker::list_resume_queue(&state.db).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2737,5 +2732,95 @@ mod tests {
 
         // Total uncompressed overflow / > 5 GB rejected
         assert!(validate_zip_entry_bounds(2, 100 * 1024 * 1024, 50 * 1024 * 1024, MAX_TOTAL_UNCOMPRESSED).is_err());
+    }
+
+    #[test]
+    fn test_read_file_access_security_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(&dir.path().join("test.db")).unwrap();
+
+        let clean_hash = "a".repeat(64);
+        assert!(check_read_file_access(&db, &clean_hash).is_ok());
+
+        // Quarantined blob must return the exact consensus quarantine error
+        let quarantined_hash = "b".repeat(64);
+        upsert_blob(&db, &quarantined_hash, Some("suspect.pdf"), 1024, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1 WHERE hash = ?1",
+                rusqlite::params![&quarantined_hash],
+            )
+            .unwrap();
+        }
+        let err = check_read_file_access(&db, &quarantined_hash).unwrap_err();
+        assert_eq!(
+            err,
+            "File is quarantined by community security consensus. Reading bytes is restricted."
+        );
+
+        // Locally blocked blob must return the exact local security policy error
+        let blocked_hash = "c".repeat(64);
+        crate::storage::blob_tracker::block_blob(&db, &blocked_hash, Some("local block")).unwrap();
+        let err = check_read_file_access(&db, &blocked_hash).unwrap_err();
+        assert_eq!(err, "File is blocked by local security policy.");
+    }
+
+    #[tokio::test]
+    async fn test_download_blob_single_read_calls_get_bytes_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let payload = bytes::Bytes::from(vec![42u8; 1024 * 1024]);
+
+        // First candidate fails download, second succeeds -> get_bytes must be called exactly once
+        let candidates = vec!["peer-offline".to_string(), "peer-online".to_string()];
+        let read_calls_clone = Arc::clone(&read_calls);
+        let payload_clone = payload.clone();
+
+        let result = download_blob_single_read(
+            &candidates,
+            |peer| {
+                let ok = peer == "peer-online";
+                async move { ok }
+            },
+            || {
+                let calls = Arc::clone(&read_calls_clone);
+                let data = payload_clone.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(data)
+                }
+            },
+        )
+        .await;
+
+        let (bytes, seeder) = result.expect("expected download to succeed on second peer");
+        assert_eq!(seeder, "peer-online");
+        assert_eq!(bytes.len(), 1024 * 1024);
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            1,
+            "get_bytes must be called exactly once after downloader.download succeeds"
+        );
+    }
+
+    #[test]
+    fn test_binary_ipc_response_raw_payload_exact_size() {
+        use tauri::ipc::IpcResponse;
+
+        for &size in &[0usize, 1024 * 1024, 16 * 1024 * 1024] {
+            let input = vec![0xABu8; size];
+            let resp = tauri::ipc::Response::new(input);
+            match resp.body().expect("response body should succeed") {
+                tauri::ipc::InvokeResponseBody::Raw(raw) => {
+                    assert_eq!(raw.len(), size);
+                }
+                tauri::ipc::InvokeResponseBody::Json(_) => {
+                    panic!("expected raw binary IPC response, got JSON");
+                }
+            }
+        }
     }
 }
