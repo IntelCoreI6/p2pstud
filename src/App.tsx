@@ -312,12 +312,11 @@ export default function App() {
   // Low-frequency safety poll (60s), paused when hidden
   useInterval(refreshNetworkProfile, 60000);
 
-  // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication, quarantine)
+  // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication)
   useEffect(() => {
     let unlistenProfile: (() => void) | undefined;
     let unlistenSsid: (() => void) | undefined;
     let unlistenScarcity: (() => void) | undefined;
-    let unlistenQuarantine: (() => void) | undefined;
 
     listen<NetworkProfileInfo>('network-profile-changed', (e) => {
       setNetworkProfile(e.payload);
@@ -340,29 +339,6 @@ export default function App() {
       refetchStats();
     }).then((un) => {
       unlistenScarcity = un;
-    });
-
-    listen<{ hash: string; reason: string }>('file-quarantined', (e) => {
-      setToastMessage(`Security notice: File ${e.payload.hash.slice(0, 8)}... was placed on community quarantine hold.`);
-      setTimeout(() => setToastMessage(null), 7000);
-      loadWorkspaceFiles();
-    }).then((un) => {
-      unlistenQuarantine = un;
-    });
-
-    let unlistenFolderCreated: (() => void) | undefined;
-    let unlistenFolderDeleted: (() => void) | undefined;
-
-    listen<string>('folder-created', (e) => {
-      setCustomFolders((prev) => (prev.includes(e.payload) ? prev : [...prev, e.payload]));
-    }).then((un) => {
-      unlistenFolderCreated = un;
-    });
-
-    listen<string>('folder-deleted', (e) => {
-      setCustomFolders((prev) => prev.filter((f) => f !== e.payload && !f.startsWith(`${e.payload}/`)));
-    }).then((un) => {
-      unlistenFolderDeleted = un;
     });
 
     let unlistenUpdate: (() => void) | undefined;
@@ -427,9 +403,6 @@ export default function App() {
       if (unlistenProfile) unlistenProfile();
       if (unlistenSsid) unlistenSsid();
       if (unlistenScarcity) unlistenScarcity();
-      if (unlistenQuarantine) unlistenQuarantine();
-      if (unlistenFolderCreated) unlistenFolderCreated();
-      if (unlistenFolderDeleted) unlistenFolderDeleted();
       if (unlistenUpdate) unlistenUpdate();
       if (unlistenUpdateDownloaded) unlistenUpdateDownloaded();
       if (unlistenDownloadProgress) unlistenDownloadProgress();
@@ -1788,11 +1761,12 @@ export default function App() {
                       className="group flex items-center justify-between rounded-lg transition-colors"
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           setCurrentView('explorer');
                           setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
                         }}
-                        className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer ${
+                        className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
                           isActive
                             ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
                             : 'text-gray-600 hover:bg-gray-100'
@@ -1814,7 +1788,8 @@ export default function App() {
                       {filter.isCustom && (
                         <IconButton
                           onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-gray-400 hover:text-rose-600 rounded transition-opacity cursor-pointer mr-1"
+                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-gray-400 hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
+                          aria-label={`Delete custom filter ${filter.name}`}
                           title={`Delete custom filter "${filter.name}"`}
                         >
                           <Trash2 className="w-3 h-3" />
