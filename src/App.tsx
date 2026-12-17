@@ -311,12 +311,11 @@ export default function App() {
   // Low-frequency safety poll (60s), paused when hidden
   useInterval(refreshNetworkProfile, 60000);
 
-  // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication, quarantine)
+  // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication)
   useEffect(() => {
     let unlistenProfile: (() => void) | undefined;
     let unlistenSsid: (() => void) | undefined;
     let unlistenScarcity: (() => void) | undefined;
-    let unlistenQuarantine: (() => void) | undefined;
 
     listen<NetworkProfileInfo>('network-profile-changed', (e) => {
       setNetworkProfile(e.payload);
@@ -339,29 +338,6 @@ export default function App() {
       refetchStats();
     }).then((un) => {
       unlistenScarcity = un;
-    });
-
-    listen<{ hash: string; reason: string }>('file-quarantined', (e) => {
-      setToastMessage(`Security notice: File ${e.payload.hash.slice(0, 8)}... was placed on community quarantine hold.`);
-      setTimeout(() => setToastMessage(null), 7000);
-      loadWorkspaceFiles();
-    }).then((un) => {
-      unlistenQuarantine = un;
-    });
-
-    let unlistenFolderCreated: (() => void) | undefined;
-    let unlistenFolderDeleted: (() => void) | undefined;
-
-    listen<string>('folder-created', (e) => {
-      setCustomFolders((prev) => (prev.includes(e.payload) ? prev : [...prev, e.payload]));
-    }).then((un) => {
-      unlistenFolderCreated = un;
-    });
-
-    listen<string>('folder-deleted', (e) => {
-      setCustomFolders((prev) => prev.filter((f) => f !== e.payload && !f.startsWith(`${e.payload}/`)));
-    }).then((un) => {
-      unlistenFolderDeleted = un;
     });
 
     let unlistenUpdate: (() => void) | undefined;
@@ -426,9 +402,6 @@ export default function App() {
       if (unlistenProfile) unlistenProfile();
       if (unlistenSsid) unlistenSsid();
       if (unlistenScarcity) unlistenScarcity();
-      if (unlistenQuarantine) unlistenQuarantine();
-      if (unlistenFolderCreated) unlistenFolderCreated();
-      if (unlistenFolderDeleted) unlistenFolderDeleted();
       if (unlistenUpdate) unlistenUpdate();
       if (unlistenUpdateDownloaded) unlistenUpdateDownloaded();
       if (unlistenDownloadProgress) unlistenDownloadProgress();
