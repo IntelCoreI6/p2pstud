@@ -93,14 +93,14 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[10px] text-gray-400 font-mono">
+                  <span className="text-[10px] text-fg-muted font-mono">
                     {formatBytes(item.size_bytes)}
                   </span>
                   <IconButton
                     label={`Dismiss ${item.name}`}
                     title="Dismiss"
                     onClick={() => onDismiss(item.id)}
-                    className="text-gray-300 hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    className="text-fg-icon hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     <X className="w-3.5 h-3.5" />
                   </IconButton>
@@ -131,7 +131,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                       ? 'text-emerald-600 font-medium'
                       : item.status === 'error'
                       ? 'text-red-500 font-medium truncate max-w-[200px]'
-                      : 'text-gray-400'
+                      : 'text-fg-muted'
                   }
                 >
                   {item.status === 'reading'
@@ -142,7 +142,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                     ? 'Uploaded successfully'
                     : item.error || 'Upload failed'}
                 </span>
-                <span className="text-gray-400 font-mono">{item.progress}%</span>
+                <span className="text-fg-muted font-mono">{item.progress}%</span>
               </div>
             </div>
           ))}

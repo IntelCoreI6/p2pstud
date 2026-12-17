@@ -492,11 +492,11 @@ export const FileRow: React.FC<FileRowProps> = ({
               e.stopPropagation();
               onToggleStar(file.hash);
             }}
-            className="p-1 rounded text-gray-300 hover:text-amber-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
+            className="p-1 rounded text-fg-icon hover:text-status-warning transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
           >
             <Star
               className={`w-4 h-4 ${
-                file.is_starred ? 'text-amber-400 fill-amber-400' : 'hover:text-amber-400'
+                file.is_starred ? 'text-status-warning fill-status-warning' : 'hover:text-status-warning'
               }`}
             />
           </IconButton>
@@ -507,7 +507,7 @@ export const FileRow: React.FC<FileRowProps> = ({
         ) : file.is_quarantined ? (
           <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 animate-pulse" />
         ) : (
-          <FileText className="w-5 h-5 text-gray-400 shrink-0" />
+          <FileText className="w-5 h-5 text-fg-icon shrink-0" />
         )}
 
         <div className="flex flex-col truncate">
@@ -611,7 +611,7 @@ export const FileRow: React.FC<FileRowProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2 text-[10px] text-gray-400 mt-0.5">
+          <div className="flex items-center gap-2 text-[10px] text-fg-muted mt-0.5">
             {file.is_dir ? (
               <span className="font-medium text-blue-600">
                 {file.item_count ?? 0} {file.item_count === 1 ? 'item' : 'items'}
@@ -629,7 +629,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     {isOwner ? 'You (Owner)' : `Owner: ${file.owner_node_id.slice(0, 8)}...`}
                   </span>
                 )}
-                <span className="font-mono text-gray-400" title={`Blob hash: ${file.hash}`}>
+                <span className="font-mono text-fg-muted" title={`Blob hash: ${file.hash}`}>
                   #{file.hash.slice(0, 8)}...
                 </span>
               </>
@@ -678,7 +678,7 @@ export const FileRow: React.FC<FileRowProps> = ({
           </div>
         )}
 
-        <span className="text-xs text-gray-400 font-mono w-16 text-right">
+        <span className="text-xs text-fg-muted font-mono w-16 text-right">
           {formatBytes(file.size_bytes)}
         </span>
 

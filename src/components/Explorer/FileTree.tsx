@@ -272,7 +272,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
             </TargetCheckbox>
           )}
 
-          <span className="text-gray-400 font-medium whitespace-nowrap">
+          <span className="text-fg-muted font-medium whitespace-nowrap">
             {filteredFiles.length} {filteredFiles.length === 1 ? 'item' : 'items'}
           </span>
 
@@ -363,7 +363,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
                   </div>
                 </div>
               </div>
-              <div className="text-[10px] text-gray-400 font-mono shrink-0">
+              <div className="text-[10px] text-fg-muted font-mono shrink-0">
                 {formatBytes(item.size_bytes)}
               </div>
             </div>
@@ -385,7 +385,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
               ? 'Shared Workspace is Empty'
               : 'This Folder is Empty'}
           </h3>
-          <p className="text-xs text-gray-400 max-w-sm mb-4">
+          <p className="text-xs text-fg-muted max-w-sm mb-4">
             {offlineOnly
               ? 'Download or pin files from the cloud swarm to make them available offline.'
               : favoritesActive
