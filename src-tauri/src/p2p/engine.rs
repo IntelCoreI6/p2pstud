@@ -10,8 +10,12 @@ use anyhow::Result;
 use iroh::endpoint::presets;
 use iroh::protocol::{ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_blobs::BlobsProtocol;
+use iroh_blobs::provider::events::{
+    AbortReason, ConnectMode, EventMask, EventSender, ObserveMode, ProviderMessage, RequestMode,
+    ThrottleMode,
+};
 use iroh_blobs::store::fs::FsStore as BlobStore;
+use iroh_blobs::{BlobsProtocol, Hash};
 
 use crate::p2p::identity::load_or_create_secret_key;
 use crate::p2p::sync::{get_sync_alpn, sync_catalog_with_peer_if_due, CatalogSyncHandler};
@@ -85,6 +89,125 @@ impl ProtocolHandler for GuardedBlobsProtocol {
     }
 }
 
+/// Check whether `hash` is currently authorized to be served on the active network:
+/// it must exist in the active network's `local_blobs` table and must not be in `blocked_blobs`.
+/// Fails closed on any database error.
+fn is_hash_authorized_in_active_network(db: &Database, hash: &Hash) -> bool {
+    let hash_hex = hash.to_hex().to_string();
+    let is_blocked = crate::storage::blob_tracker::is_blob_blocked(db, &hash_hex).unwrap_or(true);
+    if is_blocked {
+        return false;
+    }
+    matches!(
+        crate::storage::blob_tracker::get_blob(db, &hash_hex),
+        Ok(Some(_))
+    )
+}
+
+/// Build a `BlobsProtocol` with an `EventSender` interceptor that authorizes every incoming
+/// `GetRequest`, `GetManyRequest`, and `ObserveRequest` against the active network's SQLite
+/// catalog (`local_blobs` / `blocked_blobs`) and disables incoming `PushRequest`s.
+fn build_authorized_blobs_protocol(store: &BlobStore, db: Arc<Database>) -> BlobsProtocol {
+    let mask = EventMask {
+        connected: ConnectMode::None,
+        get: RequestMode::Intercept,
+        get_many: RequestMode::Intercept,
+        push: RequestMode::Disabled,
+        observe: ObserveMode::Intercept,
+        throttle: ThrottleMode::None,
+    };
+    let (event_sender, mut rx) = EventSender::channel(128, mask);
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                ProviderMessage::GetRequestReceived(msg) => {
+                    let allowed = if !msg.inner.request.ranges.is_blob() {
+                        tracing::warn!(
+                            hash = %msg.inner.request.hash,
+                            "Rejected non-raw/HashSeq blob request"
+                        );
+                        false
+                    } else {
+                        let db = db.clone();
+                        let hash = msg.inner.request.hash;
+                        tokio::task::spawn_blocking(move || {
+                            is_hash_authorized_in_active_network(&db, &hash)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    };
+                    let res = if allowed {
+                        Ok(())
+                    } else {
+                        tracing::warn!(
+                            hash = %msg.inner.request.hash,
+                            "Rejected unauthorized blob GetRequest (not in active network catalog or blocked)"
+                        );
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(res).await;
+                }
+                ProviderMessage::GetManyRequestReceived(msg) => {
+                    let db = db.clone();
+                    let hashes = msg.inner.request.hashes.clone();
+                    let allowed = tokio::task::spawn_blocking(move || {
+                        hashes
+                            .iter()
+                            .all(|h| is_hash_authorized_in_active_network(&db, h))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let res = if allowed {
+                        Ok(())
+                    } else {
+                        tracing::warn!(
+                            count = msg.inner.request.hashes.len(),
+                            "Rejected unauthorized blob GetManyRequest (contains hash outside active network catalog or blocked)"
+                        );
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(res).await;
+                }
+                ProviderMessage::ObserveRequestReceived(msg) => {
+                    let db = db.clone();
+                    let hash = msg.inner.request.hash;
+                    let allowed = tokio::task::spawn_blocking(move || {
+                        is_hash_authorized_in_active_network(&db, &hash)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let res = if allowed {
+                        Ok(())
+                    } else {
+                        tracing::warn!(
+                            hash = %msg.inner.request.hash,
+                            "Rejected unauthorized blob ObserveRequest (not in active network catalog or blocked)"
+                        );
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(res).await;
+                }
+                ProviderMessage::PushRequestReceived(msg) => {
+                    let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                }
+                ProviderMessage::ClientConnected(msg) => {
+                    let _ = msg.tx.send(Ok(())).await;
+                }
+                ProviderMessage::Throttle(msg) => {
+                    let _ = msg.tx.send(Ok(())).await;
+                }
+                ProviderMessage::ClientConnectedNotify(_)
+                | ProviderMessage::ConnectionClosed(_)
+                | ProviderMessage::GetRequestReceivedNotify(_)
+                | ProviderMessage::GetManyRequestReceivedNotify(_)
+                | ProviderMessage::PushRequestReceivedNotify(_)
+                | ProviderMessage::ObserveRequestReceivedNotify(_) => {}
+            }
+        }
+    });
+    BlobsProtocol::new(store, Some(event_sender))
+}
+
 /// A running Iroh node with its blob store.
 /// Clone is cheap (all fields are Arc-wrapped).
 #[derive(Clone)]
@@ -94,6 +217,7 @@ pub struct IrohEngine {
     pub store: BlobStore,
     pub sync_alpn: Vec<u8>,
     pub secret_key: SecretKey,
+    battery_pause_override: Option<bool>,
     _router: Arc<Router>,
 }
 
@@ -105,11 +229,15 @@ impl IrohEngine {
         crate::p2p::sync::clear_active_peers();
         let new_alpn = get_sync_alpn(&db);
         self.sync_alpn = new_alpn.clone();
-        let guarded_blobs = GuardedBlobsProtocol::new(
+        self.blobs = Arc::new(build_authorized_blobs_protocol(&self.store, db.clone()));
+        let mut guarded_blobs = GuardedBlobsProtocol::new(
             (*self.blobs).clone(),
             db.clone(),
             new_alpn.clone(),
         );
+        if let Some(paused) = self.battery_pause_override {
+            guarded_blobs = guarded_blobs.with_battery_pause_override(paused);
+        }
         let sync_handler = Arc::new(CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string()));
         let router = Router::builder(self.endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
@@ -222,7 +350,7 @@ impl IrohEngine {
         };
 
         let sync_alpn = get_sync_alpn(&db);
-        let blobs = Arc::new(BlobsProtocol::new(&store, None));
+        let blobs = Arc::new(build_authorized_blobs_protocol(&store, db.clone()));
         let guarded_blobs = GuardedBlobsProtocol::new(
             (*blobs).clone(),
             db.clone(),
@@ -297,6 +425,7 @@ impl IrohEngine {
             store,
             sync_alpn,
             secret_key,
+            battery_pause_override: None,
             _router: Arc::new(running_router),
         })
     }
@@ -311,7 +440,7 @@ impl IrohEngine {
     ) -> Self {
         let node_id = endpoint.id();
         let sync_alpn = get_sync_alpn(&db);
-        let blobs = Arc::new(BlobsProtocol::new(&store, None));
+        let blobs = Arc::new(build_authorized_blobs_protocol(&store, db.clone()));
         let guarded_blobs = GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
             .with_battery_pause_override(false);
         let sync_handler = Arc::new(CatalogSyncHandler::new(
@@ -330,6 +459,7 @@ impl IrohEngine {
             store,
             sync_alpn,
             secret_key,
+            battery_pause_override: Some(false),
             _router: Arc::new(running_router),
         }
     }
@@ -342,5 +472,193 @@ impl IrohEngine {
     /// Returns the number of currently connected peers.
     pub async fn peer_count(&self) -> usize {
         crate::p2p::sync::get_active_peer_ids().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use iroh::endpoint::PortmapperConfig;
+    use iroh::RelayMode;
+    use iroh_blobs::protocol::{GetManyRequest, GetRequest};
+    use iroh_blobs::store::mem::MemStore;
+    use tempfile::TempDir;
+    use tokio::time::timeout;
+
+    const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn bind_minimal_loopback_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
+        Ok(Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .bind()
+            .await?)
+    }
+
+    async fn try_fetch_blob(
+        client_ep: &Endpoint,
+        server_addr: EndpointAddr,
+        hash: Hash,
+    ) -> Result<Vec<u8>> {
+        let mem = MemStore::new();
+        let conn = timeout(IO_TIMEOUT, client_ep.connect(server_addr, iroh_blobs::ALPN)).await??;
+        timeout(
+            IO_TIMEOUT,
+            mem.remote().execute_get(conn, GetRequest::blob(hash)).complete(),
+        )
+        .await??;
+        Ok(mem.blobs().get_bytes(hash).await?.to_vec())
+    }
+
+    async fn try_fetch_hash_seq(
+        client_ep: &Endpoint,
+        server_addr: EndpointAddr,
+        hash: Hash,
+    ) -> Result<()> {
+        let mem = MemStore::new();
+        let conn = timeout(IO_TIMEOUT, client_ep.connect(server_addr, iroh_blobs::ALPN)).await??;
+        timeout(
+            IO_TIMEOUT,
+            mem.remote().execute_get(conn, GetRequest::all(hash)).complete(),
+        )
+        .await??;
+        Ok(())
+    }
+
+    async fn try_fetch_many(
+        client_ep: &Endpoint,
+        server_addr: EndpointAddr,
+        hashes: Vec<Hash>,
+    ) -> Result<()> {
+        let mem = MemStore::new();
+        let conn = timeout(IO_TIMEOUT, client_ep.connect(server_addr, iroh_blobs::ALPN)).await??;
+        let req = GetManyRequest::from_iter(hashes);
+        timeout(
+            IO_TIMEOUT,
+            mem.remote().execute_get_many(conn, req).complete(),
+        )
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_network_blob_authorization_blocks_private_blobs_after_network_switch(
+    ) -> Result<()> {
+        let victim_dir = TempDir::new()?;
+        let db = Arc::new(Database::open(&victim_dir.path().join("p2pstud_default.db"))?);
+        let store = BlobStore::load(&victim_dir.path().join("blobs")).await?;
+        let victim_secret = SecretKey::generate();
+        let victim_ep = bind_minimal_loopback_endpoint(victim_secret.clone()).await?;
+        let mut victim =
+            IrohEngine::new_for_loopback_test(victim_ep, victim_secret, db.clone(), store.clone());
+
+        let attacker_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        // 1. Switch victim into private swarm "swarm-a" and store a private blob.
+        db.switch_network("swarm-a")?;
+        victim.update_network_alpn(db.clone());
+        let private_payload = b"private-note-sentinel";
+        let private_tag = store.blobs().add_bytes(private_payload.to_vec()).await?;
+        let private_hex = private_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &private_hex,
+            Some("private-exam-notes.txt"),
+            private_payload.len() as u64,
+            true,
+            None,
+        )?;
+
+        // Control: unauthenticated attacker fails while victim is on private swarm "swarm-a".
+        assert!(
+            try_fetch_blob(&attacker_ep, victim.endpoint.addr(), private_tag.hash)
+                .await
+                .is_err(),
+            "unauthenticated peer must be rejected while on private swarm"
+        );
+
+        // 2. Switch victim to public swarm (same sequence as set_network_secret("")).
+        db.switch_network("")?;
+        victim.update_network_alpn(db.clone());
+
+        // Private blob must remain inaccessible on public swarm.
+        assert!(
+            try_fetch_blob(&attacker_ep, victim.endpoint.addr(), private_tag.hash)
+                .await
+                .is_err(),
+            "private swarm-a blob must be rejected after switching to public swarm"
+        );
+
+        // 3. Store a legitimate public blob in the public swarm catalog; attacker fetch must succeed.
+        let public_payload = b"public-lecture-notes";
+        let public_tag = store.blobs().add_bytes(public_payload.to_vec()).await?;
+        let public_hex = public_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &public_hex,
+            Some("public-lecture-notes.txt"),
+            public_payload.len() as u64,
+            false,
+            None,
+        )?;
+
+        let fetched = try_fetch_blob(&attacker_ep, victim.endpoint.addr(), public_tag.hash).await?;
+        assert_eq!(fetched, public_payload);
+
+        // HashSeq requests must be rejected even for an authorized root hash (prevents child-blob smuggling).
+        assert!(
+            try_fetch_hash_seq(&attacker_ep, victim.endpoint.addr(), public_tag.hash)
+                .await
+                .is_err(),
+            "HashSeq GetRequest must be rejected to prevent child-blob smuggling"
+        );
+
+        // 4. GetManyRequest mixing an authorized public hash and an unauthorized private hash must fail.
+        assert!(
+            try_fetch_many(
+                &attacker_ep,
+                victim.endpoint.addr(),
+                vec![public_tag.hash, private_tag.hash],
+            )
+            .await
+            .is_err(),
+            "GetManyRequest containing any unauthorized hash must be rejected"
+        );
+
+        // 5. GetManyRequest containing only authorized public hashes must succeed.
+        try_fetch_many(&attacker_ep, victim.endpoint.addr(), vec![public_tag.hash]).await?;
+
+        // 6. If a blob is blocked in blocked_blobs (even if still present in FsStore), reject it.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&public_hex, 1_i64, "test-block"],
+            )?;
+        }
+        assert!(
+            try_fetch_blob(&attacker_ep, victim.endpoint.addr(), public_tag.hash)
+                .await
+                .is_err(),
+            "blocked blob must be rejected even if present in local_blobs and FsStore"
+        );
+
+        // 7. If the same content hash is legitimately registered in the public swarm, serving it succeeds.
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &private_hex,
+            Some("republished-public-copy.txt"),
+            private_payload.len() as u64,
+            false,
+            None,
+        )?;
+        let shared_fetched =
+            try_fetch_blob(&attacker_ep, victim.endpoint.addr(), private_tag.hash).await?;
+        assert_eq!(shared_fetched, private_payload);
+
+        Ok(())
     }
 }
