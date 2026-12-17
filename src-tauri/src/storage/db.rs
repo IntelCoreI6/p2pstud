@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -236,9 +237,14 @@ const MIGRATIONS: &[&str] = &[
     WHERE id NOT IN (SELECT MIN(id) FROM seeding_receipts GROUP BY signature);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_signature_unique ON seeding_receipts(signature);
     "#,
+    // Migration 0021 — Index local_blobs(name) to eliminate full table scans during catalog sync
+    r#"
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_name ON local_blobs(name);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(64);
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=1000;")?;
     let current_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let current_ver = current_version.max(0) as usize;
@@ -437,6 +443,7 @@ pub struct Database {
     conn: Mutex<Connection>,
     data_dir: PathBuf,
     active_network_secret: Mutex<String>,
+    lock_acquisitions: AtomicUsize,
 }
 
 impl Database {
@@ -478,6 +485,7 @@ impl Database {
             conn: Mutex::new(conn),
             data_dir,
             active_network_secret: Mutex::new(initial_secret.clone()),
+            lock_acquisitions: AtomicUsize::new(0),
         };
 
         let _ = db.register_known_network(&initial_secret);
@@ -871,7 +879,7 @@ impl Database {
 
     /// Retrieve a settings value by key. Returns `Ok(None)` if not set.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         let result = conn.query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![key],
@@ -930,7 +938,13 @@ impl Database {
     /// Expose a reference to the inner connection for use by other modules.
     /// Callers must lock it themselves; this gives controlled access.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         self.conn.lock().unwrap()
+    }
+
+    /// Return the cumulative number of `Database::lock()` acquisitions on this instance.
+    pub fn lock_count(&self) -> usize {
+        self.lock_acquisitions.load(Ordering::Relaxed)
     }
 }
 
@@ -1041,15 +1055,15 @@ mod tests {
         )
         .unwrap();
 
-        // Run all remaining migrations (2..=20)
+        // Run all remaining migrations (2..=21)
         apply_migrations_to_conn(&conn).unwrap();
 
-        // Verify final user_version == 20
+        // Verify final user_version == 21
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
 
         // Verify preserved row + written_at (M0009) and catalog_first_seen_at (M0012) backfills
         let (size, last_acc, pinned, written_at, catalog_first_seen_at): (i64, i64, i64, Option<i64>, Option<i64>) = conn
@@ -1086,12 +1100,12 @@ mod tests {
             .unwrap();
         assert_eq!(auto_host, "false");
 
-        // Re-running apply_migrations_to_conn at v20 is idempotent
+        // Re-running apply_migrations_to_conn at v21 is idempotent
         apply_migrations_to_conn(&conn).unwrap();
         let version_after: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 20);
+        assert_eq!(version_after, 21);
     }
 
     #[test]
@@ -1133,13 +1147,13 @@ mod tests {
         )
         .unwrap();
 
-        // Apply migrations 15..=20
+        // Apply migrations 15..=21
         apply_migrations_to_conn(&conn).unwrap();
 
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
 
         // Relay URL upgraded to Iroh 1.4 EU endpoint
         let relay_url: String = conn
