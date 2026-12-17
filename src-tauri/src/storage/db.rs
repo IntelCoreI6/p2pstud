@@ -1904,4 +1904,32 @@ mod tests {
         db.delete_setting("custom_blob_dir").unwrap();
         assert_eq!(db.resolve_blob_dir(), default_blobs);
     }
+
+    #[test]
+    fn test_bundled_sqlite_version_at_least_3_54_0() {
+        // Regression test for RUSTSEC-2026-0459 / CVE-2026-119375:
+        // SQLite < 3.54.0 can expose uninitialized page-cache memory when opening a DB
+        // with a mismatched -wal file. Ensure the statically linked SQLite is >= 3.54.0.
+        let version_num = rusqlite::version_number();
+        assert!(
+            version_num >= 3_054_000,
+            "Expected bundled SQLite version >= 3.54.0 (3054000), got {version_num} ({})",
+            rusqlite::version()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let conn = db.lock();
+        let version_str: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let parts: Vec<u32> = version_str
+            .split('.')
+            .map(|p| p.parse::<u32>().expect("numeric SQLite version component"))
+            .collect();
+        assert!(
+            parts.len() >= 3 && (parts[0], parts[1], parts[2]) >= (3, 54, 0),
+            "Expected SELECT sqlite_version() >= 3.54.0, got {version_str}"
+        );
+    }
 }

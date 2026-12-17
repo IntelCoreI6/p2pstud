@@ -775,10 +775,8 @@ fn sha256_file_streaming(path: &Path) -> Result<String, String> {
         pending.push(0x00);
     }
     pending.extend_from_slice(&(total_bytes.saturating_mul(8)).to_be_bytes());
-    for chunk in pending.chunks_exact(64) {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        compress(&mut h, &block);
+    for block in pending.as_chunks::<64>().0 {
+        compress(&mut h, block);
     }
     Ok(h.iter().map(|v| format!("{v:08X}")).collect())
 }
