@@ -148,7 +148,7 @@ describe('OnboardingWizard workflows', () => {
 
     expect(harness.state.settings.network_secret).toBe('physics-lab-secret');
     expect(harness.state.settings.cache_limit_bytes).toBe(20 * 1024 * 1024 * 1024);
-    expect(harness.state.settings.network_profile_override).toBe('campus');
+    expect(harness.state.networkProfile.override_active).toBe('campus');
     expect(harness.state.settings.bandwidth_cap).toBe('2mb');
     expect(harness.state.settings.pause_on_battery).toBe(false);
     expect(harness.state.settings.warn_metered).toBe(false);

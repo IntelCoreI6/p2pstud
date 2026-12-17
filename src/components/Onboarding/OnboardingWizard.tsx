@@ -37,7 +37,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
       }
 
       if (settings.cacheQuotaBytes !== undefined && !settings.fullMirror) {
-        await invoke('set_cache_limit', { limitBytes: settings.cacheQuotaBytes });
+        await invoke('set_cache_limit', { bytes: settings.cacheQuotaBytes, fullMirror: false });
       }
 
       if (settings.campusModeDefault !== undefined) {
