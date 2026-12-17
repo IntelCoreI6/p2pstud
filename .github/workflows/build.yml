@@ -41,7 +41,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Rust stable
@@ -68,18 +68,18 @@ jobs:
         run: npm run test -- --run
 
       - name: Run Rust unit and loopback integration tests
-        run: cargo test --workspace --features integration
+        run: cargo test --workspace --locked --features integration
 
       - name: Build frontend
         run: npm run build
 
       - name: Build Headless Anchor Binary
-        run: cargo build --release --bin anchor
+        run: cargo build --release --locked --bin anchor
 
       - name: Build Tauri Desktop Client
         env:
           P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
-        run: npx tauri build
+        run: npm run tauri -- build -- --locked
 
       - name: Export Standalone Intermediary Binaries
         shell: bash

@@ -1,0 +1,6 @@
+# Configuration for `cargo audit` (https://docs.rs/cargo-audit).
+# Add temporary RUSTSEC advisory IDs to `ignore` only for unpatched upstream
+# advisories, along with a comment explaining why and when to revisit.
+
+[advisories]
+ignore = []

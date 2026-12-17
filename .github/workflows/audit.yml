@@ -1,0 +1,76 @@
+name: Dependency & Security Audit
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+# Cancel in-progress runs of the same workflow if a new run is triggered
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least-privilege workflow-level permissions (matches build.yml)
+permissions:
+  contents: read
+
+jobs:
+  npm-audit:
+    name: npm lockfile & audit
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Verify package-lock.json and install dependencies
+        run: npm ci
+
+      - name: Audit npm dependencies
+        env:
+          # Override via repository variable NPM_AUDIT_LEVEL (low | moderate | high | critical)
+          NPM_AUDIT_LEVEL: ${{ vars.NPM_AUDIT_LEVEL || 'high' }}
+        run: npm audit --audit-level="$NPM_AUDIT_LEVEL"
+
+  cargo-audit:
+    name: Cargo lockfile & audit
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Verify Cargo.lock is in sync
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo dependencies
+        env:
+          # Optional comma-separated RUSTSEC IDs to ignore temporarily (e.g. RUSTSEC-2026-0001)
+          CARGO_AUDIT_IGNORE: ${{ vars.CARGO_AUDIT_IGNORE }}
+        shell: bash
+        run: |
+          args=()
+          if [ -n "$CARGO_AUDIT_IGNORE" ]; then
+            IFS=',' read -ra ignored_ids <<< "$CARGO_AUDIT_IGNORE"
+            for id in "${ignored_ids[@]}"; do
+              id="${id// /}"
+              if [ -n "$id" ]; then
+                args+=(--ignore "$id")
+              fi
+            done
+          fi
+          # Automatically reads .cargo/audit.toml when present in the workspace root.
+          cargo audit "${args[@]}"
