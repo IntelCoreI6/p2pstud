@@ -800,7 +800,7 @@ export function NetworkSettings() {
                   <button
                     onClick={() => {
                       setTransferSource(db.network_secret);
-                      setTransferTarget(db.is_active ? '' : db.network_secret);
+                      setTransferTarget('');
                       setTransferSummary(null);
                     }}
                     className="px-2.5 py-1 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
