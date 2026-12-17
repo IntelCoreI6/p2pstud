@@ -29,8 +29,8 @@ import {
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
 import { formatBytes } from '../../utils/formatters';
+import { IconButton } from '../ui';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
-import { IconButton } from '../ui/IconButton';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
 import { TargetCheckbox } from '../ui/TargetCheckbox';
 
@@ -485,14 +485,14 @@ export const FileRow: React.FC<FileRowProps> = ({
         {/* Star Button for study prioritization */}
         {!file.is_dir && onToggleStar && (
           <IconButton
+            label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
+            aria-pressed={Boolean(file.is_starred)}
+            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
             onClick={(e) => {
               e.stopPropagation();
               onToggleStar(file.hash);
             }}
             className="p-1 rounded text-gray-300 hover:text-amber-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
-            aria-label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
-            aria-pressed={Boolean(file.is_starred)}
-            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
           >
             <Star
               className={`w-4 h-4 ${
@@ -643,13 +643,13 @@ export const FileRow: React.FC<FileRowProps> = ({
         {!file.is_dir && onRate && (
           <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
             <IconButton
+              label={`Rate ${file.name} helpful (+1)`}
+              title="Helpful study material (+1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
-              aria-label={`Rate ${file.name} helpful (+1)`}
               className="rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Helpful study material (+1)"
             >
               <ThumbsUp className="w-3 h-3" />
             </IconButton>
@@ -665,13 +665,13 @@ export const FileRow: React.FC<FileRowProps> = ({
               {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
             </span>
             <IconButton
+              label={`Rate ${file.name} low quality (-1)`}
+              title="Low quality / inaccurate (-1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
-              aria-label={`Rate ${file.name} low quality (-1)`}
               className="rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Low quality / inaccurate (-1)"
             >
               <ThumbsDown className="w-3 h-3" />
             </IconButton>

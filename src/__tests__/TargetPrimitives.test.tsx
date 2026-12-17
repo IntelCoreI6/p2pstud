@@ -25,7 +25,7 @@ describe('Target-size UI Primitives', () => {
         <IconButton
           ref={ref}
           onClick={handleClick}
-          aria-label="Close panel"
+          label="Close panel"
           className="text-gray-400"
         >
           <span>X</span>
@@ -35,6 +35,7 @@ describe('Target-size UI Primitives', () => {
       const btn = screen.getByRole('button', { name: 'Close panel' });
       expect(btn).toHaveAttribute('type', 'button');
       expect(btn).toHaveClass('min-w-6', 'min-h-6', 'inline-flex', 'items-center', 'justify-center', 'text-gray-400');
+      expect(btn.querySelector('span')).toHaveAttribute('aria-hidden', 'true');
       expect(ref.current).toBe(btn);
 
       fireEvent.click(btn);
@@ -44,7 +45,7 @@ describe('Target-size UI Primitives', () => {
     it('allows overriding type and disabled attributes', () => {
       const handleClick = vi.fn();
       render(
-        <IconButton type="submit" disabled onClick={handleClick} title="Submit icon">
+        <IconButton type="submit" disabled onClick={handleClick} label="Submit icon" title>
           <span>Go</span>
         </IconButton>
       );
