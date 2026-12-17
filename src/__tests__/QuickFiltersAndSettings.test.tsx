@@ -1,6 +1,7 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import App from '../App';
+import App, { QuickFilter } from '../App';
 import { setupTauriMock, MockBlobRecord } from './test-utils/tauriMock';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -170,5 +171,41 @@ describe('Quick Filters & Unified Settings (mounted App)', () => {
     // Tab 4: Backups & Updates
     fireEvent.click(screen.getByTitle('Snapshot backups, restore, and update manager'));
     expect(await screen.findByText('Software Updates')).toBeInTheDocument();
+  });
+
+  describe('Custom Quick Filter Keyboard Accessibility', () => {
+    it('reveals custom quick filter delete button on keyboard focus and deletes filter via Enter', async () => {
+      setupTauriMock();
+      const user = userEvent.setup();
+      const customFilter: QuickFilter = {
+        id: 'custom-notebooks',
+        name: 'Lab Notebooks',
+        extensions: ['.ipynb', '.py'],
+        isCustom: true,
+      };
+      localStorage.setItem('p2pstud_custom_quick_filters', JSON.stringify([customFilter]));
+
+      render(<App />);
+
+      const filterBtn = await screen.findByRole('button', { name: /^Lab Notebooks$/i });
+      const deleteBtn = screen.getByRole('button', {
+        name: /Delete custom filter Lab Notebooks/i,
+      });
+
+      expect(deleteBtn).toHaveClass('focus-visible:opacity-100');
+      expect(deleteBtn).toHaveClass('group-focus-within:opacity-100');
+      expect(deleteBtn).toHaveClass('focus-visible:ring-2');
+
+      filterBtn.focus();
+      await user.tab();
+      expect(deleteBtn).toHaveFocus();
+
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /^Lab Notebooks$/i })).not.toBeInTheDocument();
+      });
+      expect(JSON.parse(localStorage.getItem('p2pstud_custom_quick_filters') || '[]')).toEqual([]);
+    });
   });
 });
