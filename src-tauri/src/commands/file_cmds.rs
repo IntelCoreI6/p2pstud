@@ -1545,29 +1545,31 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
             !head.windows(5).any(|w| w == b"%PDF-")
         }
         "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" => {
+            const MAX_DOC_ZIP_ENTRIES: usize = 4096;
             if data.len() < 4 || &data[0..4] != b"PK\x03\x04" {
                 return true;
             }
-            // SECURITY (AUDIT-52): Inspect ZIP entries of OOXML/ODF docs for embedded VBA/Basic macros
-            // or malformed archives; fail closed if macros are present.
+            // SECURITY (AUDIT-52): Inspect ZIP entries of OOXML/ODF docs for embedded VBA/Basic/XLM
+            // macros, ActiveX controls, embedded OLE objects, oversized archives, or unreadable entries;
+            // fail closed on any violation or error.
             let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
                 return true;
             };
-            let entry_count = archive.len().min(4096);
-            for idx in 0..entry_count {
-                if let Ok(entry) = archive.by_index(idx) {
-                    if let Ok(raw_name) = entry.name() {
-                        let ename = raw_name.to_ascii_lowercase().replace('\\', "/");
-                        if ename.contains("vbaproject.bin")
-                            || ename.starts_with("basic/")
-                            || ename.contains("/basic/")
-                            || ename.starts_with("scripts/")
-                            || ename.contains("/macros/")
-                            || ename.ends_with(".vba")
-                        {
-                            return true;
-                        }
-                    }
+            if archive.len() > MAX_DOC_ZIP_ENTRIES {
+                return true;
+            }
+            for idx in 0..archive.len() {
+                let Ok(entry) = archive.by_index(idx) else {
+                    return true;
+                };
+                if std::str::from_utf8(entry.name_raw()).is_err() {
+                    return true;
+                }
+                let Ok(raw_name) = entry.name() else {
+                    return true;
+                };
+                if is_disallowed_doc_archive_entry(&raw_name) {
+                    return true;
                 }
             }
             false
@@ -1579,6 +1581,32 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
         "webp" => data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP",
         _ => false,
     }
+}
+
+/// Returns `true` if a ZIP entry name inside an OOXML/ODF archive corresponds to
+/// VBA/Basic/XLM macros, dialog sheets, ActiveX controls, or embedded OLE objects.
+fn is_disallowed_doc_archive_entry(raw_name: &str) -> bool {
+    let normalized = raw_name.to_ascii_lowercase().replace('\\', "/");
+    let ename = normalized.trim_start_matches('/');
+    ename.contains("vbaproject.bin")
+        || ename.contains("vbaprojectsignature.bin")
+        || ename.contains("vbadata.xml")
+        || ename.ends_with(".vba")
+        || ename.starts_with("basic/")
+        || ename.contains("/basic/")
+        || ename.starts_with("scripts/")
+        || ename.contains("/scripts/")
+        || ename.starts_with("macros/")
+        || ename.contains("/macros/")
+        || ename.starts_with("xl/macrosheets/")
+        || ename.starts_with("macrosheets/")
+        || ename.contains("/macrosheets/")
+        || ename.starts_with("xl/dialogsheets/")
+        || ename.starts_with("dialogsheets/")
+        || ename.contains("/dialogsheets/")
+        || ename.starts_with("activex/")
+        || ename.contains("/activex/")
+        || ename.contains("oleobject")
 }
 
 /// Materialize a catalog file on disk and open it with the OS default application.
@@ -2674,34 +2702,137 @@ mod tests {
         assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), b"PK\x03\x04dummy"));
 
         // Legitimate macro-free OOXML .docx (valid ZIP containing word/document.xml)
-        let valid_docx = {
+        let build_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
             use std::io::Write;
             let mut cursor = std::io::Cursor::new(Vec::new());
             {
                 let mut z = zip::ZipWriter::new(&mut cursor);
                 let opts = zip::write::SimpleFileOptions::default();
-                z.start_file("word/document.xml", opts).unwrap();
-                z.write_all(b"<w:document/>").unwrap();
+                for (name, content) in entries {
+                    z.start_file(*name, opts).unwrap();
+                    z.write_all(content).unwrap();
+                }
                 z.finish().unwrap();
             }
             cursor.into_inner()
         };
+
+        let valid_docx = build_zip(&[("word/document.xml", b"<w:document/>")]);
         assert!(!is_executable_masquerading_as_doc(Path::new("report.docx"), &valid_docx));
 
+        let valid_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/worksheets/sheet1.xml", b"<worksheet/>"),
+        ]);
+        assert!(!is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &valid_xlsx));
+
         // AUDIT-52: OOXML .docx containing embedded VBA macros (word/vbaProject.bin) must be rejected
-        let macro_docx = {
+        let macro_docx = build_zip(&[("word/vbaProject.bin", b"macro-payload")]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &macro_docx));
+
+        // 4097-entry .docx with word/vbaProject.bin at index 4096 must fail closed
+        let padded_4097_docx = {
             use std::io::Write;
             let mut cursor = std::io::Cursor::new(Vec::new());
             {
                 let mut z = zip::ZipWriter::new(&mut cursor);
-                let opts = zip::write::SimpleFileOptions::default();
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                for i in 0..4096 {
+                    z.start_file(format!("pad/{i:04}.txt"), opts).unwrap();
+                }
                 z.start_file("word/vbaProject.bin", opts).unwrap();
                 z.write_all(b"macro-payload").unwrap();
                 z.finish().unwrap();
             }
             cursor.into_inner()
         };
-        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &macro_docx));
+        assert!(is_executable_masquerading_as_doc(Path::new("notes.docx"), &padded_4097_docx));
+
+        // 4096-entry clean .docx at the inspection boundary must still be allowed
+        let clean_4096_docx = {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                for i in 0..4096 {
+                    z.start_file(format!("pad/{i:04}.txt"), opts).unwrap();
+                }
+                z.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        assert!(!is_executable_masquerading_as_doc(Path::new("notes.docx"), &clean_4096_docx));
+
+        // Excel 4.0 XLM macro sheet must be rejected
+        let xlm_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/macrosheets/sheet1.xml", b"<xm:macrosheet/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &xlm_xlsx));
+
+        // Mixed-case & Windows backslash path normalization for XLM macro sheet
+        let backslash_xlm_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            (r"XL\MacroSheets\Sheet1.XML", b"<xm:macrosheet/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &backslash_xlm_xlsx));
+
+        // Excel dialog sheet must be rejected
+        let dialog_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/dialogsheets/sheet1.xml", b"<dialogsheet/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &dialog_xlsx));
+
+        // ActiveX control in OOXML must be rejected
+        let activex_docx = build_zip(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/activex/activeX1.xml", b"<ax:ocx/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &activex_docx));
+
+        // Embedded OLE object in OOXML must be rejected
+        let ole_docx = build_zip(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/embeddings/oleObject1.bin", b"ole-payload"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &ole_docx));
+
+        // VBA data artifact in OOXML must be rejected
+        let vbadata_docx = build_zip(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/vbaData.xml", b"<wne:vbaSuppData/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &vbadata_docx));
+
+        // Non-UTF-8 entry name (with UTF-8 flag bit 11 set) must fail closed (entry.name() returns Err)
+        let mut non_utf8_docx = build_zip(&[("word/caf\u{00e9}.xml", b"<w:document/>")]);
+        let needle = "word/caf\u{00e9}.xml".as_bytes();
+        let replacement = b"word/caf\xff\xfe.xml";
+        assert_eq!(needle.len(), replacement.len());
+        let mut pos = 0;
+        let mut replaced = 0;
+        while let Some(idx) = non_utf8_docx[pos..].windows(needle.len()).position(|w| w == needle) {
+            let start = pos + idx;
+            non_utf8_docx[start..start + needle.len()].copy_from_slice(replacement);
+            pos = start + needle.len();
+            replaced += 1;
+        }
+        assert!(replaced >= 2, "expected filename in both local header and central directory");
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &non_utf8_docx));
+
+        // Encrypted/unreadable entry must fail closed (archive.by_index() returns Err)
+        let mut encrypted_docx = build_zip(&[("word/document.xml", b"<w:document/>")]);
+        // Central directory header starts with PK\x01\x02; general purpose bit flag is at +8..+10.
+        // Setting bit 0 marks the entry as encrypted, causing archive.by_index(0) to return Err.
+        let cd_pos = encrypted_docx
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header present");
+        encrypted_docx[cd_pos + 8] |= 0x01;
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &encrypted_docx));
 
         // Legitimate PDF (starts with %PDF-)
         let real_pdf = b"%PDF-1.7\n%\xb5\xed\xae\xfb\n";
