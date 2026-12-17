@@ -7,8 +7,8 @@ use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
 use crate::storage::blob_tracker::{
     cast_delete_vote, cast_keep_vote, delete_blob, get_blob, get_seed_count,
-    list_all_blobs_filtered, record_peer_seed, remove_delete_vote, remove_keep_vote, rename_blob,
-    set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
+    list_all_blobs_filtered_for_node, record_peer_seed, remove_delete_vote, remove_keep_vote,
+    rename_blob, set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
 };
 use crate::storage::hosting_worker::is_blob_cached;
 use crate::AppState;
@@ -112,8 +112,6 @@ pub(crate) fn emit_import_progress(app: Option<&AppHandle>, payload: &ImportProg
 /// Works 100% offline using the preloaded local store and SQLite metadata.
 #[tauri::command]
 pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, String> {
-    let mut blobs = list_all_blobs_filtered(&state.db, true).map_err(|e| e.to_string())?;
-
     // Determine our node ID (from running engine or persistent secret key on disk)
     let my_node_id = {
         let guard = state.engine.read().await;
@@ -125,6 +123,9 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
                 .map(|k| k.public().to_string())
         }
     };
+
+    let mut blobs = list_all_blobs_filtered_for_node(&state.db, true, my_node_id.as_deref())
+        .map_err(|e| e.to_string())?;
 
     let engine_guard = state.engine.read().await;
     let store_guard = state.store.read().await;
@@ -195,13 +196,7 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
                 let _ = crate::storage::blob_tracker::mark_blob_remote(&state.db, &blob.hash);
                 blob.written_at = Some(0);
             }
-            blob.seed_count = get_seed_count(
-                &state.db,
-                &blob.hash,
-                my_node_id.as_deref(),
-                blob.is_cached,
-            )
-            .unwrap_or(if blob.is_cached { 1 } else { 0 });
+            blob.seed_count = blob.seed_count.saturating_add(usize::from(blob.is_cached));
         }
     }
     Ok(blobs)
