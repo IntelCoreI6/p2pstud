@@ -63,8 +63,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub bandwidth_cap: Option<String>,
     #[serde(default)]
-    pub pause_on_battery: Option<bool>,
-    #[serde(default)]
     pub battery_mode: Option<String>,
     #[serde(default)]
     pub warn_metered: Option<bool>,
@@ -89,7 +87,6 @@ impl std::fmt::Debug for AppSettings {
             )
             .field("onboarding_complete", &self.onboarding_complete)
             .field("bandwidth_cap", &self.bandwidth_cap)
-            .field("pause_on_battery", &self.pause_on_battery)
             .field("battery_mode", &self.battery_mode)
             .field("warn_metered", &self.warn_metered)
             .field("auto_host_public_files", &self.auto_host_public_files)
@@ -271,7 +268,6 @@ pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings,
         network_secret,
         onboarding_complete,
         bandwidth_cap: Some(bandwidth_cap),
-        pause_on_battery: Some(pause_on_battery),
         battery_mode: Some(battery_mode),
         warn_metered: Some(warn_metered),
         auto_host_public_files: Some(auto_host_public_files),
@@ -348,23 +344,11 @@ pub async fn update_app_settings(
             .map_err(|e| e.to_string())?;
     }
 
-    if let Some(pause) = settings.pause_on_battery {
-        state
-            .db
-            .set_setting("pause_on_battery", &pause.to_string())
-            .map_err(|e| e.to_string())?;
-    }
-
     if let Some(ref mode) = settings.battery_mode {
         let normalized = normalize_battery_mode(mode)?;
         state
             .db
             .set_setting("battery_mode", normalized)
-            .map_err(|e| e.to_string())?;
-        // Keep the legacy boolean in sync for older builds / downgrades.
-        state
-            .db
-            .set_setting("pause_on_battery", &(normalized == "pause").to_string())
             .map_err(|e| e.to_string())?;
     }
 
@@ -422,22 +406,6 @@ fn normalize_battery_mode(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-/// Set pause on battery setting (legacy boolean, kept for compatibility).
-#[tauri::command]
-pub async fn set_pause_on_battery(
-    pause: bool,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    state
-        .db
-        .set_setting("pause_on_battery", &pause.to_string())
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("battery_mode", if pause { "pause" } else { "normal" })
-        .map_err(|e| e.to_string())
-}
-
 /// Set the three-way battery behaviour: `pause`, `eco`, or `normal`.
 #[tauri::command]
 pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Result<(), String> {
@@ -445,10 +413,6 @@ pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Resul
     state
         .db
         .set_setting("battery_mode", normalized)
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("pause_on_battery", &(normalized == "pause").to_string())
         .map_err(|e| e.to_string())
 }
 
@@ -616,7 +580,7 @@ const ALLOWED_READ_SETTINGS: &[&str] = &[
     "auto_host_public_files",
     "autostart_enabled",
     "bandwidth_cap",
-    "pause_on_battery",
+    "battery_mode",
     "warn_metered",
     "theme",
 ];
@@ -946,7 +910,6 @@ mod tests {
             network_secret: "super-secret-passphrase-2026".to_string(),
             onboarding_complete: Some("true".to_string()),
             bandwidth_cap: None,
-            pause_on_battery: Some(true),
             battery_mode: Some("eco".to_string()),
             warn_metered: Some(true),
             auto_host_public_files: Some(false),

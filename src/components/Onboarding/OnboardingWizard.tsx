@@ -45,8 +45,10 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
         await invoke('set_bandwidth_cap', { cap: settings.bandwidthCap });
       }
 
+      const batteryMode = settings.pauseOnBattery === false ? 'normal' : 'pause';
+
       if (settings.pauseOnBattery !== undefined) {
-        await invoke('set_pause_on_battery', { pause: settings.pauseOnBattery });
+        await invoke('set_battery_mode', { mode: batteryMode });
       }
 
       if (settings.warnMetered !== undefined) {
@@ -63,7 +65,7 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
           network_secret: settings.passphrase || '',
           onboarding_complete: 'true',
           bandwidth_cap: settings.bandwidthCap || '512kb',
-          pause_on_battery: settings.pauseOnBattery !== undefined ? settings.pauseOnBattery : true,
+          battery_mode: batteryMode,
           warn_metered: settings.warnMetered !== undefined ? settings.warnMetered : true,
         },
       });
