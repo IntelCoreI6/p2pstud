@@ -1816,7 +1816,7 @@ export default function App() {
                           label={`Delete custom filter ${filter.name}`}
                           title={`Delete custom filter "${filter.name}"`}
                           onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 p-1 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
+                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
                         >
                           <Trash2 className="w-3 h-3" />
                         </IconButton>
@@ -1956,13 +1956,14 @@ export default function App() {
                 >
                   Trusted Network
                 </button>
-                <button
+                <IconButton
+                  label="Dismiss prompt for this session"
+                  title
                   onClick={() => setDismissedNetworkPrompt(true)}
-                  className="text-gray-400 hover:text-white text-xs px-1 cursor-pointer"
-                  title="Dismiss prompt for this session"
+                  className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
                 >
                   ✕
-                </button>
+                </IconButton>
               </div>
             </div>
           )}
@@ -2273,7 +2274,7 @@ export default function App() {
               label="Dismiss update notification"
               title="Dismiss"
               onClick={handleDismissUpdateToast}
-              className="text-slate-400 hover:text-white cursor-pointer"
+              className="text-slate-400 hover:text-white rounded cursor-pointer"
             >
               <X className="w-4 h-4" />
             </IconButton>

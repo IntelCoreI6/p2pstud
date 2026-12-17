@@ -32,6 +32,7 @@ import { formatBytes } from '../../utils/formatters';
 import { IconButton } from '../ui';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
+import { TargetCheckbox } from '../ui/TargetCheckbox';
 
 interface FileRowProps {
   file: FileEntry;
@@ -468,9 +469,9 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-3 overflow-hidden">
         {/* Selection Checkbox */}
         {onToggleSelect && !file.is_dir && (
-          <input
-            type="checkbox"
+          <TargetCheckbox
             checked={isSelected}
+            stopPropagation
             onChange={(e) => {
               e.stopPropagation();
               onToggleSelect(file.hash);
@@ -579,7 +580,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     if (onVoteKeep) onVoteKeep(file.hash);
                   }
                 }}
-                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-inset ${
+                className={`target-min gap-1 px-2 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-inset ${
                   hasVotedKeep
                     ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-300 hover:bg-emerald-100'
@@ -640,7 +641,7 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-4">
         {/* Rating Controls (Thumbs up / down) */}
         {!file.is_dir && onRate && (
-          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1.5 py-0.5 text-xs text-gray-600">
+          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
             <IconButton
               label={`Rate ${file.name} helpful (+1)`}
               title="Helpful study material (+1)"
@@ -648,7 +649,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
-              className="p-0.5 rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              className="rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <ThumbsUp className="w-3 h-3" />
             </IconButton>
@@ -670,7 +671,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
-              className="p-0.5 rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              className="rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <ThumbsDown className="w-3 h-3" />
             </IconButton>
@@ -697,6 +698,7 @@ export const FileRow: React.FC<FileRowProps> = ({
           onOpenChange={setMenuOpen}
           triggerLabel={`Actions for ${file.name}`}
           triggerIcon={<MoreVertical className="w-4 h-4" />}
+          triggerClassName="inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
         />
       </div>
     </InteractiveRow>

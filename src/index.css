@@ -12,6 +12,12 @@
   --status-warning: #b45309;  /* 5.02:1 on #fff, 4.81:1 on #f9fafb */
 }
 
+@layer components {
+  .target-min {
+    @apply min-w-6 min-h-6 inline-flex items-center justify-center;
+  }
+}
+
 html, body, #root {
   height: 100%;
   margin: 0;
