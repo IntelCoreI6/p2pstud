@@ -52,6 +52,7 @@ import { ImportingBanner } from './components/ImportingBanner';
 import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
 import { SecurityDetailsModal } from './components/Modals/SecurityDetailsModal';
+import { ModalDialog } from './components/Modals/ModalDialog';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isSameNodeId, toCanonicalHexNodeId } from './utils/nodeId';
@@ -100,6 +101,7 @@ const DEFAULT_QUICK_FILTERS: QuickFilter[] = [
 
 export default function App() {
   const [onboardingComplete, setOnboardingComplete] = useState<boolean | null>(null);
+  const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
   const [paths, setPaths] = useState<string[]>(['Shared Cloud']);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [customFolders, setCustomFolders] = useState<string[]>([]);
@@ -119,6 +121,7 @@ export default function App() {
     }
   });
   const [showAddFilterModal, setShowAddFilterModal] = useState<boolean>(false);
+  const filterNameInputRef = useRef<HTMLInputElement>(null);
   const [newFilterName, setNewFilterName] = useState('');
   const [newFilterExts, setNewFilterExts] = useState('');
   const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
@@ -2052,11 +2055,12 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-3">
                     <button
-                      onClick={() => setOnboardingComplete(false)}
+                      type="button"
+                      onClick={() => setShowOnboardingModal(true)}
                       className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition shadow-sm"
                       title="Run the initial setup wizard again"
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                      <Sparkles className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
                       Re-run Onboarding
                     </button>
                     <button
@@ -2243,139 +2247,171 @@ export default function App() {
       )}
 
       {/* Quit Intercept / Safe Shutdown Confirmation Modal (R16.2/3, R23.3) */}
-      {showQuitModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full border border-gray-200 p-6 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200 shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-gray-900">
-                  {isUpdatePending
-                    ? 'Update Ready to Install'
-                    : soleSeedsOnQuit.length > 0
-                    ? 'Sole Seed Shutdown Warning'
-                    : 'Exit P2P Workspace'}
-                </h3>
-                <p className="text-xs text-gray-600 mt-1 leading-relaxed">
-                  {isUpdatePending
-                    ? 'A downloaded update is ready to install. Do you want to apply it now and restart, or close without installing?'
-                    : soleSeedsOnQuit.length > 0
-                    ? `Warning: You are currently the ONLY active online seed for ${soleSeedsOnQuit.length} course file(s). If you close the app now, these files will be unavailable to your peers until you return.`
-                    : 'Are you sure you want to exit P2PStud? Background seeding will stop.'}
-                </p>
-              </div>
+      <ModalDialog
+        isOpen={showQuitModal}
+        onClose={() => setShowQuitModal(false)}
+        titleId="quit-modal-title"
+        descriptionId="quit-modal-description"
+        role="alertdialog"
+        className="max-w-md"
+        backdropClassName="backdrop:bg-black/60 backdrop:backdrop-blur-sm"
+      >
+        <div className="bg-white rounded-xl shadow-2xl w-full border border-gray-200 p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200 shrink-0">
+              <AlertTriangle className="w-5 h-5" aria-hidden="true" />
             </div>
+            <div>
+              <h3 id="quit-modal-title" className="text-sm font-bold text-gray-900">
+                {isUpdatePending
+                  ? 'Update Ready to Install'
+                  : soleSeedsOnQuit.length > 0
+                  ? 'Sole Seed Shutdown Warning'
+                  : 'Exit P2P Workspace'}
+              </h3>
+              <p id="quit-modal-description" className="text-xs text-gray-600 mt-1 leading-relaxed">
+                {isUpdatePending
+                  ? 'A downloaded update is ready to install. Do you want to apply it now and restart, or close without installing?'
+                  : soleSeedsOnQuit.length > 0
+                  ? `Warning: You are currently the ONLY active online seed for ${soleSeedsOnQuit.length} course file(s). If you close the app now, these files will be unavailable to your peers until you return.`
+                  : 'Are you sure you want to exit P2PStud? Background seeding will stop.'}
+              </p>
+            </div>
+          </div>
 
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
+            <button
+              type="button"
+              onClick={() => setShowQuitModal(false)}
+              className="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded-lg font-medium cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleMinimizeToTray}
+              className="px-3 py-1.5 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium cursor-pointer"
+              title="Keep seeding in background while hiding the window"
+            >
+              Minimize to Tray
+            </button>
+            {isUpdatePending ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmExit(false)}
+                  className="px-3 py-1.5 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium cursor-pointer"
+                >
+                  Quit Without Installing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmExit(true)}
+                  className="px-4 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold shadow-xs cursor-pointer"
+                >
+                  Install & Restart
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleConfirmExit(false)}
+                className={`px-4 py-1.5 text-xs text-white rounded-lg font-semibold shadow-xs cursor-pointer ${
+                  soleSeedsOnQuit.length > 0 ? 'bg-red-600 hover:bg-red-700' : 'bg-gray-900 hover:bg-gray-800'
+                }`}
+              >
+                {soleSeedsOnQuit.length > 0 ? 'Quit Anyway' : 'Quit'}
+              </button>
+            )}
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Add Custom Quick Filter Modal */}
+      <ModalDialog
+        isOpen={showAddFilterModal}
+        onClose={() => setShowAddFilterModal(false)}
+        titleId="add-filter-modal-title"
+        initialFocusRef={filterNameInputRef}
+        className="max-w-sm"
+        backdropClassName="backdrop:bg-black/40"
+      >
+        <div className="bg-white rounded-xl shadow-xl w-full p-5 space-y-4 animate-in fade-in zoom-in-95">
+          <div className="flex items-center justify-between">
+            <h3 id="add-filter-modal-title" className="text-sm font-bold text-gray-900 flex items-center gap-2">
+              <Filter className="w-4 h-4 text-blue-600" aria-hidden="true" />
+              Add Custom Quick Filter
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowAddFilterModal(false)}
+              aria-label="Close custom filter dialog"
+              className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
+            >
+              <span aria-hidden="true">✕</span>
+            </button>
+          </div>
+          <form onSubmit={handleAddCustomFilter} className="space-y-3">
+            <div>
+              <label htmlFor="custom-filter-label" className="block text-[11px] font-semibold text-gray-700 mb-1">
+                Filter Label
+              </label>
+              <input
+                id="custom-filter-label"
+                ref={filterNameInputRef}
+                type="text"
+                placeholder="e.g. Python Scripts, Datasets"
+                value={newFilterName}
+                onChange={(e) => setNewFilterName(e.target.value)}
+                className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="custom-filter-extensions" className="block text-[11px] font-semibold text-gray-700 mb-1">
+                File Extensions or Keywords (comma-separated)
+              </label>
+              <input
+                id="custom-filter-extensions"
+                type="text"
+                placeholder="e.g. .py, .ipynb or .csv, .parquet"
+                value={newFilterExts}
+                onChange={(e) => setNewFilterExts(e.target.value)}
+                className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+              />
+              <p className="text-[10px] text-gray-400 mt-1">
+                Files matching any of these extensions will be displayed when this filter is clicked.
+              </p>
+            </div>
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
               <button
-                onClick={() => setShowQuitModal(false)}
+                type="button"
+                onClick={() => setShowAddFilterModal(false)}
                 className="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded-lg font-medium cursor-pointer"
               >
                 Cancel
               </button>
               <button
-                onClick={handleMinimizeToTray}
-                className="px-3 py-1.5 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium cursor-pointer"
-                title="Keep seeding in background while hiding the window"
+                type="submit"
+                disabled={!newFilterName.trim() || !newFilterExts.trim()}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer shadow-xs"
               >
-                Minimize to Tray
+                Create Filter
               </button>
-              {isUpdatePending ? (
-                <>
-                  <button
-                    onClick={() => handleConfirmExit(false)}
-                    className="px-3 py-1.5 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium cursor-pointer"
-                  >
-                    Quit Without Installing
-                  </button>
-                  <button
-                    onClick={() => handleConfirmExit(true)}
-                    className="px-4 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold shadow-xs cursor-pointer"
-                  >
-                    Install & Restart
-                  </button>
-                </>
-              ) : (
-                <button
-                  onClick={() => handleConfirmExit(false)}
-                  className={`px-4 py-1.5 text-xs text-white rounded-lg font-semibold shadow-xs cursor-pointer ${
-                    soleSeedsOnQuit.length > 0 ? 'bg-red-600 hover:bg-red-700' : 'bg-gray-900 hover:bg-gray-800'
-                  }`}
-                >
-                  {soleSeedsOnQuit.length > 0 ? 'Quit Anyway' : 'Quit'}
-                </button>
-              )}
             </div>
-          </div>
+          </form>
         </div>
-      )}
+      </ModalDialog>
 
-      {/* Add Custom Quick Filter Modal */}
-      {showAddFilterModal && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl shadow-xl max-w-sm w-full p-5 space-y-4 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-                <Filter className="w-4 h-4 text-blue-600" />
-                Add Custom Quick Filter
-              </h3>
-              <button
-                onClick={() => setShowAddFilterModal(false)}
-                className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-            <form onSubmit={handleAddCustomFilter} className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                  Filter Label
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Python Scripts, Datasets"
-                  value={newFilterName}
-                  onChange={(e) => setNewFilterName(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
-                  autoFocus
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                  File Extensions or Keywords (comma-separated)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. .py, .ipynb or .csv, .parquet"
-                  value={newFilterExts}
-                  onChange={(e) => setNewFilterExts(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
-                />
-                <p className="text-[10px] text-gray-400 mt-1">
-                  Files matching any of these extensions will be displayed when this filter is clicked.
-                </p>
-              </div>
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => setShowAddFilterModal(false)}
-                  className="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded-lg font-medium cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!newFilterName.trim() || !newFilterExts.trim()}
-                  className="px-3.5 py-1.5 text-xs font-semibold bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer shadow-xs"
-                >
-                  Create Filter
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {/* Settings-triggered Onboarding Wizard Modal (dismissible, Settings stays mounted underneath) */}
+      {showOnboardingModal && (
+        <OnboardingWizard
+          isOpen={showOnboardingModal}
+          onComplete={() => {
+            setShowOnboardingModal(false);
+            setOnboardingComplete(true);
+          }}
+          onCancel={() => setShowOnboardingModal(false)}
+        />
       )}
     </div>
   );
