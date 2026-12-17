@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
+import { formatBytes } from '../../utils/formatters';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
 
@@ -72,14 +73,6 @@ export const DANGEROUS_EXTENSIONS = [
 export function isDangerousFile(filename: string): boolean {
   const lower = filename.toLowerCase();
   return DANGEROUS_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 export const FileRow: React.FC<FileRowProps> = ({
