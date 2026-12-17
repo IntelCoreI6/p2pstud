@@ -80,6 +80,7 @@ tauri-plugin-autostart = "2.0.0-rc.1"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 
 [dev-dependencies]
+rusqlite    = { version = "0.31", features = ["trace"] }
 tokio-test  = "0.4"
 
 [features]
