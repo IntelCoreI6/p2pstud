@@ -844,12 +844,24 @@ export default function App() {
 
       if (!savePath) return;
 
-      setToastMessage(`Exporting "${folderNameOrPath}" to ZIP archive...`);
-      await invoke('export_folder_zip', {
-        virtualPath,
-        destPath: savePath,
-      });
-      setToastMessage(`Successfully exported folder to:\n${savePath}`);
+      const unlistenExportProgress = await listen<{ done: number; total: number }>(
+        'export-progress',
+        (event) => {
+          setToastMessage(
+            `Exporting "${folderNameOrPath}" to ZIP archive... (${event.payload.done}/${event.payload.total})`
+          );
+        }
+      );
+      try {
+        setToastMessage(`Exporting "${folderNameOrPath}" to ZIP archive...`);
+        await invoke('export_folder_zip', {
+          virtualPath,
+          destPath: savePath,
+        });
+        setToastMessage(`Successfully exported folder to:\n${savePath}`);
+      } finally {
+        unlistenExportProgress();
+      }
     } catch (err) {
       console.error('Failed to export folder ZIP:', err);
       alert(`Folder export failed: ${err}`);

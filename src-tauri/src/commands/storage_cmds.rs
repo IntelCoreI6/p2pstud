@@ -487,11 +487,10 @@ pub async fn set_network_secret(
     Ok(())
 }
 
-/// Update the cache limit quota. Accepts either `limit_bytes` or `bytes` / `full_mirror`.
+/// Update the cache limit quota and optional full-mirror flag.
 #[tauri::command]
 pub async fn set_cache_limit(
-    limit_bytes: Option<u64>,
-    bytes: Option<Option<u64>>,
+    bytes: Option<u64>,
     full_mirror: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -501,8 +500,7 @@ pub async fn set_cache_limit(
             .set_setting("full_mirror", &fm.to_string())
             .map_err(|e| e.to_string())?;
     }
-    let target_limit = limit_bytes.or(bytes.flatten());
-    if let Some(val) = target_limit {
+    if let Some(val) = bytes {
         state
             .db
             .set_setting("cache_limit_bytes", &val.to_string())
