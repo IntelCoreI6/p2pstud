@@ -293,13 +293,13 @@ describe('Accessible Names Across Views', () => {
       </div>
     );
 
-    const moreBtn = screen.getByRole('button', { name: 'More actions for Lecture1.pdf' });
+    const moreBtn = screen.getByRole('button', { name: 'Actions for Lecture1.pdf' });
     expect(moreBtn.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
-    expect(screen.getByRole('button', { name: 'Star Lecture1.pdf for quick access' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Rate Lecture1.pdf as helpful' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Rate Lecture1.pdf as low quality' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Star Lecture1.pdf' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Rate Lecture1.pdf helpful (+1)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Rate Lecture1.pdf low quality (-1)' })).toBeInTheDocument();
 
-    expect(screen.getByRole('button', { name: 'Close ZIP import modal' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close ZIP import dialog' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Close security details' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Submit your own report/i }));
@@ -333,7 +333,7 @@ describe('Accessible Names Across Views', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Add/i }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Close Add Custom Quick Filter modal/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Close custom filter dialog/i })).toBeInTheDocument();
     });
     expect(screen.getByLabelText(/Filter Label/i)).toBeInTheDocument();
     const extInput = screen.getByLabelText(/File Extensions or Keywords/i);
