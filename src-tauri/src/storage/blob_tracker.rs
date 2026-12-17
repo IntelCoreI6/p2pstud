@@ -1029,76 +1029,69 @@ pub fn total_pinned_bytes(db: &Database) -> Result<u64> {
     Ok(bytes as u64)
 }
 
+const BLOB_RECORD_SELECT_COLUMNS: &str =
+    "hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at, \
+     written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at";
+
+fn map_blob_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRecord> {
+    Ok(BlobRecord {
+        hash: row.get(0)?,
+        name: row.get(1)?,
+        size_bytes: row.get::<_, i64>(2)? as u64,
+        last_accessed_at: row.get(3)?,
+        is_pinned: row.get::<_, i64>(4)? != 0,
+        owner_node_id: row.get(5)?,
+        delete_votes: Vec::new(),
+        keep_votes: Vec::new(),
+        deletion_scheduled_at: row.get(6)?,
+        seed_count: 1,
+        is_cached: false,
+        written_at: row.get(7)?,
+        is_quarantined: row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+        quarantine_expires_at: row.get(9)?,
+        quarantine_report_count: 0,
+        upvotes: 0,
+        downvotes: 0,
+        net_rating: 0,
+        is_starred: false,
+        catalog_first_seen_at: row.get(10)?,
+        last_any_seed_seen_at: row.get(11)?,
+    })
+}
+
+/// Populate derived metadata fields on a `BlobRecord`.
+/// Callers must drop any held `db.lock()` guard before invoking this helper,
+/// as the underlying queries acquire `db.lock()` internally.
+fn hydrate_blob_record(db: &Database, record: &mut BlobRecord) {
+    record.delete_votes = get_delete_votes(db, &record.hash).unwrap_or_default();
+    record.keep_votes = get_keep_votes(db, &record.hash).unwrap_or_default();
+    record.seed_count = get_seed_count(db, &record.hash, None, false).unwrap_or(1);
+    let (up, down, net) = get_file_ratings(db, &record.hash).unwrap_or((0, 0, 0));
+    record.upvotes = up;
+    record.downvotes = down;
+    record.net_rating = net;
+    record.is_starred = is_starred(db, &record.hash).unwrap_or(false);
+    record.quarantine_report_count = get_quarantine_report_count(db, &record.hash).unwrap_or(0);
+}
+
 /// Return unpinned blobs ordered oldest-first (for eviction).
 pub fn oldest_unpinned(db: &Database, limit: usize) -> Result<Vec<BlobRecord>> {
     let mut records = {
         let conn = db.lock();
-        let mut stmt = conn.prepare(
-            "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                    written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
+        let sql = format!(
+            "SELECT {BLOB_RECORD_SELECT_COLUMNS}
              FROM local_blobs
              WHERE is_pinned = 0 AND written_at IS NOT NULL AND written_at > 0
              ORDER BY last_accessed_at ASC
-             LIMIT ?1",
-        )?;
-        let raw_rows = stmt.query_map(params![limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)? as u64,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)? != 0,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<i64>>(11)?,
-            ))
-        })?;
-
-        let mut list = Vec::new();
-        for r in raw_rows {
-            let (hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                 written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at) = r?;
-            list.push(BlobRecord {
-                hash,
-                name,
-                size_bytes,
-                last_accessed_at,
-                is_pinned,
-                owner_node_id,
-                delete_votes: Vec::new(),
-                keep_votes: Vec::new(),
-                deletion_scheduled_at,
-                seed_count: 1,
-                is_cached: false,
-                written_at,
-                is_quarantined,
-                quarantine_expires_at,
-                quarantine_report_count: 0,
-                upvotes: 0,
-                downvotes: 0,
-                net_rating: 0,
-                is_starred: false,
-                catalog_first_seen_at,
-                last_any_seed_seen_at,
-            });
-        }
-        list
+             LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], map_blob_record_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for r in &mut records {
-        r.delete_votes = get_delete_votes(db, &r.hash).unwrap_or_default();
-        r.keep_votes = get_keep_votes(db, &r.hash).unwrap_or_default();
-        r.seed_count = get_seed_count(db, &r.hash, None, false).unwrap_or(1);
-        let (up, down, net) = get_file_ratings(db, &r.hash).unwrap_or((0, 0, 0));
-        r.upvotes = up;
-        r.downvotes = down;
-        r.net_rating = net;
-        r.is_starred = is_starred(db, &r.hash).unwrap_or(false);
-        r.quarantine_report_count = get_quarantine_report_count(db, &r.hash).unwrap_or(0);
+    for record in &mut records {
+        hydrate_blob_record(db, record);
     }
 
     Ok(records)
@@ -1106,69 +1099,22 @@ pub fn oldest_unpinned(db: &Database, limit: usize) -> Result<Vec<BlobRecord>> {
 
 /// Look up a single blob by hash.
 pub fn get_blob(db: &Database, hash: &str) -> Result<Option<BlobRecord>> {
-    let result = {
+    let record = {
         let conn = db.lock();
-        conn.query_row(
-            "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                    written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
-             FROM local_blobs WHERE hash = ?1",
-            params![hash],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, i64>(2)? as u64,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)? != 0,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                    row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, Option<i64>>(10)?,
-                    row.get::<_, Option<i64>>(11)?,
-                ))
-            },
-        )
+        let sql = format!(
+            "SELECT {BLOB_RECORD_SELECT_COLUMNS}
+             FROM local_blobs WHERE hash = ?1"
+        );
+        conn.query_row(&sql, params![hash], map_blob_record_row)
+            .optional()?
     };
 
-    let (hash_val, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-         written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at) = match result {
-        Ok(vals) => vals,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(mut record) = record else {
+        return Ok(None);
     };
 
-    let delete_votes = get_delete_votes(db, &hash_val).unwrap_or_default();
-    let keep_votes = get_keep_votes(db, &hash_val).unwrap_or_default();
-    let seed_count = get_seed_count(db, &hash_val, None, false).unwrap_or(1);
-    let (upvotes, downvotes, net_rating) = get_file_ratings(db, &hash_val).unwrap_or((0, 0, 0));
-    let is_starred_val = is_starred(db, &hash_val).unwrap_or(false);
-    let quarantine_report_count = get_quarantine_report_count(db, &hash_val).unwrap_or(0);
-
-    Ok(Some(BlobRecord {
-        hash: hash_val,
-        name,
-        size_bytes,
-        last_accessed_at,
-        is_pinned,
-        owner_node_id,
-        delete_votes,
-        keep_votes,
-        deletion_scheduled_at,
-        seed_count,
-        is_cached: false,
-        written_at,
-        is_quarantined,
-        quarantine_expires_at,
-        quarantine_report_count,
-        upvotes,
-        downvotes,
-        net_rating,
-        is_starred: is_starred_val,
-        catalog_first_seen_at,
-        last_any_seed_seen_at,
-    }))
+    hydrate_blob_record(db, &mut record);
+    Ok(Some(record))
 }
 
 /// Return all blobs in the database ordered by last_accessed_at descending (excluding quarantined files by default).
@@ -1192,81 +1138,25 @@ pub fn list_all_blobs_filtered(db: &Database, include_quarantined: bool) -> Resu
 
     let mut records = {
         let conn = db.lock();
-        let sql = if include_quarantined {
-            "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                    written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
-             FROM local_blobs
-             WHERE hash NOT IN (SELECT hash FROM deleted_blobs)
-               AND hash NOT IN (SELECT hash FROM blocked_blobs)
-             ORDER BY last_accessed_at DESC"
+        let quarantine_filter = if include_quarantined {
+            ""
         } else {
-            "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                    written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
+            "(is_quarantined = 0 OR is_quarantined IS NULL) AND "
+        };
+        let sql = format!(
+            "SELECT {BLOB_RECORD_SELECT_COLUMNS}
              FROM local_blobs
-             WHERE (is_quarantined = 0 OR is_quarantined IS NULL)
-               AND hash NOT IN (SELECT hash FROM deleted_blobs)
+             WHERE {quarantine_filter}hash NOT IN (SELECT hash FROM deleted_blobs)
                AND hash NOT IN (SELECT hash FROM blocked_blobs)
              ORDER BY last_accessed_at DESC"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let raw_rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)? as u64,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)? != 0,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<i64>>(11)?,
-            ))
-        })?;
-
-        let mut list = Vec::new();
-        for r in raw_rows {
-            let (hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                 written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at) = r?;
-            list.push(BlobRecord {
-                hash,
-                name,
-                size_bytes,
-                last_accessed_at,
-                is_pinned,
-                owner_node_id,
-                delete_votes: Vec::new(),
-                keep_votes: Vec::new(),
-                deletion_scheduled_at,
-                seed_count: 1,
-                is_cached: false,
-                written_at,
-                is_quarantined,
-                quarantine_expires_at,
-                quarantine_report_count: 0,
-                upvotes: 0,
-                downvotes: 0,
-                net_rating: 0,
-                is_starred: false,
-                catalog_first_seen_at,
-                last_any_seed_seen_at,
-            });
-        }
-        list
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_blob_record_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for r in &mut records {
-        r.delete_votes = get_delete_votes(db, &r.hash).unwrap_or_default();
-        r.keep_votes = get_keep_votes(db, &r.hash).unwrap_or_default();
-        r.seed_count = get_seed_count(db, &r.hash, None, false).unwrap_or(1);
-        let (up, down, net) = get_file_ratings(db, &r.hash).unwrap_or((0, 0, 0));
-        r.upvotes = up;
-        r.downvotes = down;
-        r.net_rating = net;
-        r.is_starred = is_starred(db, &r.hash).unwrap_or(false);
-        r.quarantine_report_count = get_quarantine_report_count(db, &r.hash).unwrap_or(0);
+    for record in &mut records {
+        hydrate_blob_record(db, record);
     }
 
     Ok(records)
