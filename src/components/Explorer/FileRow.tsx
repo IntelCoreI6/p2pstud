@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import { 
   Folder, 
   FileText, 
@@ -36,7 +36,7 @@ interface FileRowProps {
   isSelected?: boolean;
   onToggleSelect?: (hash: string) => void;
   currentUserId?: string | null;
-  onClick: () => void;
+  onClick: (file: FileEntry) => void;
   onPin: (hash: string) => void;
   onUnpin: (hash: string) => void;
   onDownload: (hash: string) => void;
@@ -82,7 +82,7 @@ function formatBytes(bytes: number): string {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
-export const FileRow: React.FC<FileRowProps> = ({
+export const FileRow: React.FC<FileRowProps> = React.memo(({
   file,
   isSelected = false,
   onToggleSelect,
@@ -113,24 +113,52 @@ export const FileRow: React.FC<FileRowProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [isDragTarget, setIsDragTarget] = useState(false);
 
-  const isOwner = Boolean(
-    file.owner_node_id && currentUserId && isSameNodeId(file.owner_node_id, currentUserId)
-  );
-  const isSoleSeed = (file.seeds_count ?? 1) <= 1;
-  const deleteVotes = file.delete_votes || [];
-  const keepVotes = file.keep_votes || [];
-  const hasVotedDelete = Boolean(currentUserId && deleteVotes.some((v) => isSameNodeId(v, currentUserId)));
-  const hasVotedKeep = Boolean(currentUserId && keepVotes.some((v) => isSameNodeId(v, currentUserId)));
+  const {
+    isOwner,
+    isSoleSeed,
+    deleteVotes,
+    keepVotes,
+    hasVotedDelete,
+    hasVotedKeep,
+    deleteRatio,
+    isScheduledForDeletion,
+    timeRemaining,
+  } = useMemo(() => {
+    const owner = Boolean(
+      file.owner_node_id && currentUserId && isSameNodeId(file.owner_node_id, currentUserId)
+    );
+    const soleSeed = (file.seeds_count ?? 1) <= 1;
+    const dVotes = file.delete_votes || [];
+    const kVotes = file.keep_votes || [];
+    const votedDelete = Boolean(currentUserId && dVotes.some((v) => isSameNodeId(v, currentUserId)));
+    const votedKeep = Boolean(currentUserId && kVotes.some((v) => isSameNodeId(v, currentUserId)));
 
-  const totalVotes = deleteVotes.length + keepVotes.length;
-  const deleteRatio = totalVotes > 0 ? Math.round((deleteVotes.length / totalVotes) * 100) : 0;
+    const totalVotes = dVotes.length + kVotes.length;
+    const ratio = totalVotes > 0 ? Math.round((dVotes.length / totalVotes) * 100) : 0;
 
-  const nowSecs = Math.floor(Date.now() / 1000);
-  const isScheduledForDeletion = Boolean(file.deletion_scheduled_at && file.deletion_scheduled_at > nowSecs);
-  const remainingSecs = isScheduledForDeletion ? ((file.deletion_scheduled_at || 0) - nowSecs) : 0;
-  const remainingHours = Math.floor(remainingSecs / 3600);
-  const remainingMins = Math.floor((remainingSecs % 3600) / 60);
-  const timeRemaining = remainingHours > 0 ? `${remainingHours}h ${remainingMins}m` : `${remainingMins}m`;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const scheduled = Boolean(file.deletion_scheduled_at && file.deletion_scheduled_at > nowSecs);
+    const remainingSecs = scheduled ? (file.deletion_scheduled_at || 0) - nowSecs : 0;
+    const remainingHours = Math.floor(remainingSecs / 3600);
+    const remainingMins = Math.floor((remainingSecs % 3600) / 60);
+    const remaining = remainingHours > 0 ? `${remainingHours}h ${remainingMins}m` : `${remainingMins}m`;
+
+    return {
+      isOwner: owner,
+      isSoleSeed: soleSeed,
+      deleteVotes: dVotes,
+      keepVotes: kVotes,
+      hasVotedDelete: votedDelete,
+      hasVotedKeep: votedKeep,
+      deleteRatio: ratio,
+      isScheduledForDeletion: scheduled,
+      timeRemaining: remaining,
+    };
+  }, [file, currentUserId]);
+
+  const handleActivate = useCallback(() => {
+    onClick(file);
+  }, [onClick, file]);
 
   const copyHash = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -196,9 +224,7 @@ export const FileRow: React.FC<FileRowProps> = ({
       label: 'Open Folder',
       icon: <Folder className="w-3.5 h-3.5 text-blue-500" />,
       restoreFocus: false,
-      onSelect: () => {
-        if (onClick) onClick();
-      },
+      onSelect: handleActivate,
     });
     if (onExportFolderZip) {
       menuItems.push({
@@ -433,7 +459,7 @@ export const FileRow: React.FC<FileRowProps> = ({
 
   return (
     <InteractiveRow
-      onActivate={onClick}
+      onActivate={handleActivate}
       onOpenContextMenu={() => setMenuOpen(true)}
       draggable={!file.is_dir}
       onDragStart={(e) => {
@@ -519,7 +545,7 @@ export const FileRow: React.FC<FileRowProps> = ({
         <div className="flex flex-col truncate">
           <div className="flex items-center gap-2 truncate">
             <InteractiveRowPrimaryButton
-              onClick={onClick}
+              onClick={handleActivate}
               className={`text-sm font-medium truncate ${
                 file.is_quarantined ? 'text-red-900 line-through' : 'text-gray-800'
               }`}
@@ -710,4 +736,6 @@ export const FileRow: React.FC<FileRowProps> = ({
       </div>
     </InteractiveRow>
   );
-};
+});
+
+FileRow.displayName = 'FileRow';
