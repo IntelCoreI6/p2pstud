@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { Save, CheckCircle2, Loader2 } from 'lucide-react';
 import { readFileBytes } from '../../utils/readFileBytes';
+import { FormField } from '../ui';
 
 interface MarkdownEditorProps {
   hash?: string;
@@ -141,14 +142,21 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       {/* Split Pane */}
       <div className="flex-1 flex overflow-hidden">
         {/* Editor Area */}
-        <div className="w-1/2 border-r border-gray-200 flex flex-col">
-          <textarea
-            value={content}
-            onChange={handleChange}
-            placeholder="Type markdown notes here..."
-            className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-0 leading-relaxed text-gray-800"
-          />
-        </div>
+        <FormField
+          label="Markdown notes editor"
+          visuallyHiddenLabel
+          className="w-1/2 border-r border-gray-200 flex flex-col"
+        >
+          {(controlProps) => (
+            <textarea
+              {...controlProps}
+              value={content}
+              onChange={handleChange}
+              placeholder="Type markdown notes here..."
+              className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-0 leading-relaxed text-gray-800"
+            />
+          )}
+        </FormField>
 
         {/* Live Preview Area */}
         <div

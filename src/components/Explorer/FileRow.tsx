@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
+import { IconButton } from '../ui';
 
 interface FileRowProps {
   file: FileEntry;
@@ -250,20 +251,21 @@ export const FileRow: React.FC<FileRowProps> = ({
 
         {/* Star Button for study prioritization */}
         {!file.is_dir && onToggleStar && (
-          <button
+          <IconButton
+            label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name} for quick access`}
+            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
             onClick={(e) => {
               e.stopPropagation();
               onToggleStar(file.hash);
             }}
             className="p-1 rounded text-gray-300 hover:text-amber-400 transition-colors"
-            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
           >
             <Star
               className={`w-4 h-4 ${
                 file.is_starred ? 'text-amber-400 fill-amber-400' : 'hover:text-amber-400'
               }`}
             />
-          </button>
+          </IconButton>
         )}
 
         {file.is_dir ? (
@@ -400,16 +402,17 @@ export const FileRow: React.FC<FileRowProps> = ({
         {/* Rating Controls (Thumbs up / down) */}
         {!file.is_dir && onRate && (
           <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1.5 py-0.5 text-xs text-gray-600">
-            <button
+            <IconButton
+              label={`Rate ${file.name} as helpful`}
+              title="Helpful study material (+1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
               className="p-0.5 hover:text-emerald-600 transition-colors"
-              title="Helpful study material (+1)"
             >
               <ThumbsUp className="w-3 h-3" />
-            </button>
+            </IconButton>
             <span
               className={`font-mono text-[11px] font-semibold px-0.5 ${
                 (file.net_rating ?? 0) > 0
@@ -421,16 +424,17 @@ export const FileRow: React.FC<FileRowProps> = ({
             >
               {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
             </span>
-            <button
+            <IconButton
+              label={`Rate ${file.name} as low quality`}
+              title="Low quality / inaccurate (-1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
               className="p-0.5 hover:text-red-600 transition-colors"
-              title="Low quality / inaccurate (-1)"
             >
               <ThumbsDown className="w-3 h-3" />
-            </button>
+            </IconButton>
           </div>
         )}
 
@@ -448,7 +452,9 @@ export const FileRow: React.FC<FileRowProps> = ({
           )}
         </div>
 
-        <button
+        <IconButton
+          label={`More actions for ${file.name}`}
+          title="More actions"
           onClick={(e) => {
             e.stopPropagation();
             setMenuOpen(!menuOpen);
@@ -456,7 +462,7 @@ export const FileRow: React.FC<FileRowProps> = ({
           className="p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600"
         >
           <MoreVertical className="w-4 h-4" />
-        </button>
+        </IconButton>
       </div>
 
       {/* Context Menu */}

@@ -1,5 +1,6 @@
 import React from 'react';
 import { FileArchive, AlertTriangle, FolderInput, Upload, X, ShieldAlert } from 'lucide-react';
+import { IconButton } from '../ui';
 
 export interface ZipFileItem {
   name: string;
@@ -56,12 +57,14 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
               <p className="text-[11px] text-gray-500">Security & extraction options</p>
             </div>
           </div>
-          <button
+          <IconButton
+            label="Close ZIP import modal"
+            title="Close"
             onClick={onCancel}
             className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
-          </button>
+          </IconButton>
         </div>
 
         {/* Content */}
