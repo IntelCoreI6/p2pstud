@@ -1,19 +1,12 @@
 import React, { useState } from 'react';
 import { UploadCloud, CheckCircle2, AlertCircle, Loader2, ChevronDown, ChevronUp, X } from 'lucide-react';
 import { UploadItem } from '../../types';
+import { formatBytes } from '../../utils/formatters';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
   onDismiss: (id: string) => void;
   onClearAll: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({

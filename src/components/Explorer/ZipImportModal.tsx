@@ -1,5 +1,6 @@
 import React from 'react';
 import { FileArchive, AlertTriangle, FolderInput, Upload, X, ShieldAlert } from 'lucide-react';
+import { formatBytes } from '../../utils/formatters';
 
 export interface ZipFileItem {
   name: string;
@@ -18,14 +19,6 @@ interface ZipImportModalProps {
   onUnpack: () => void;
   onUploadAsZip: () => void;
   onCancel: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
 export const ZipImportModal: React.FC<ZipImportModalProps> = ({
@@ -76,7 +69,7 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
             </div>
             <div className="flex justify-between items-center">
               <span className="text-gray-500 font-medium">Size:</span>
-              <span className="font-semibold text-gray-700">{formatBytes(fileBytes)}</span>
+              <span className="font-semibold text-gray-700">{formatBytes(fileBytes, 2)}</span>
             </div>
             <div className="flex justify-between items-center">
               <span className="text-gray-500 font-medium">Destination:</span>
