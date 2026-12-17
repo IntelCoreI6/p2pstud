@@ -1787,11 +1787,12 @@ export default function App() {
                       className="group flex items-center justify-between rounded-lg transition-colors"
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           setCurrentView('explorer');
                           setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
                         }}
-                        className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer ${
+                        className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
                           isActive
                             ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
                             : 'text-gray-600 hover:bg-gray-100'
@@ -1812,8 +1813,10 @@ export default function App() {
                       </button>
                       {filter.isCustom && (
                         <button
+                          type="button"
                           onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 p-1 text-gray-400 hover:text-rose-600 rounded transition-opacity cursor-pointer mr-1"
+                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 p-1 text-gray-400 hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
+                          aria-label={`Delete custom filter ${filter.name}`}
                           title={`Delete custom filter "${filter.name}"`}
                         >
                           <Trash2 className="w-3 h-3" />
