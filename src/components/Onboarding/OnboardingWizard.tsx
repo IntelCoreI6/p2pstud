@@ -32,7 +32,7 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
       }
 
       if (settings.cacheQuotaBytes !== undefined && !settings.fullMirror) {
-        await invoke('set_cache_limit', { limitBytes: settings.cacheQuotaBytes });
+        await invoke('set_cache_limit', { bytes: settings.cacheQuotaBytes, fullMirror: false });
       }
 
       if (settings.campusModeDefault !== undefined) {
