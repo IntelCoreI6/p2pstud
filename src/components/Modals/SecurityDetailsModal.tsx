@@ -109,8 +109,9 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
             <div className="flex items-center justify-between text-[11px] text-gray-500 font-mono">
               <span className="truncate max-w-[280px]">BLAKE3: {file.hash}</span>
               <button
+                type="button"
                 onClick={handleCopyHash}
-                className="inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 shrink-0 font-sans"
+                className="target-min gap-1 px-1.5 text-xs text-blue-600 hover:text-blue-800 rounded shrink-0 font-sans"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? 'Copied' : 'Copy'}
@@ -206,7 +207,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               <button
                 type="button"
                 onClick={() => setShowReportInput(true)}
-                className="text-xs text-red-600 hover:text-red-700 font-semibold underline underline-offset-2"
+                className="target-min text-xs text-red-600 hover:text-red-700 font-semibold underline underline-offset-2"
               >
                 + Submit your own report for this file
               </button>

@@ -26,6 +26,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { NetworkProfileInfo, SsidRule, PeerInfo, NetworkDatabaseInfo, TransferSummary, AppSettings } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
+import { IconButton } from '../ui/IconButton';
 
 export function NetworkSettings() {
   // Network Profile & Stealth
@@ -694,13 +695,13 @@ export function NetworkSettings() {
                   >
                     {rule.profile === 'campus' ? 'Campus Stealth' : 'Trusted Network'}
                   </span>
-                  <button
+                  <IconButton
                     onClick={() => handleDeleteRule(rule.ssid)}
-                    className="text-gray-400 hover:text-red-600 transition cursor-pointer p-0.5"
+                    className="text-gray-400 hover:text-red-600 rounded transition cursor-pointer"
                     title="Delete rule"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  </IconButton>
                 </div>
               </div>
             ))}
@@ -862,12 +863,12 @@ export function NetworkSettings() {
                   placeholder="Enter target network secret (or leave blank for Default Open Network)"
                   value={transferTarget}
                   onChange={(e) => setTransferTarget(e.target.value)}
-                  className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-14 focus:border-indigo-500 focus:outline-none"
+                  className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500 focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={() => setShowSecret((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-500 hover:text-gray-700 cursor-pointer"
+                  className="target-min absolute right-2 top-1/2 -translate-y-1/2 px-1.5 text-[11px] text-gray-500 hover:text-gray-700 rounded cursor-pointer"
                 >
                   {showSecret ? 'Hide' : 'Show'}
                 </button>
@@ -926,16 +927,15 @@ export function NetworkSettings() {
                 placeholder="Enter secret passphrase (e.g. course-group-2026)"
                 value={networkSecret}
                 onChange={(e) => setNetworkSecret(e.target.value)}
-                className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-10 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
+                className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
               />
-              <button
-                type="button"
+              <IconButton
                 onClick={() => setShowSecret(!showSecret)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 rounded cursor-pointer"
                 title={showSecret ? "Hide passphrase" : "Show passphrase"}
               >
                 {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
+              </IconButton>
             </div>
             <p className="text-[11px] text-gray-400 mt-1">
               Leave blank to use the default open network. Changing this secret isolates your workspace from other student groups.

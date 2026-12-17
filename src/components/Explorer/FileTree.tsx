@@ -19,6 +19,7 @@ import {
 import { FileEntry, UploadItem } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
 import { FileRow } from './FileRow';
+import { TargetCheckbox } from '../ui/TargetCheckbox';
 
 interface FileTreeProps {
   files: FileEntry[];
@@ -267,16 +268,15 @@ export const FileTree: React.FC<FileTreeProps> = ({
           )}
 
           {selectableFiles.length > 0 && (
-            <label className="flex items-center gap-1.5 cursor-pointer text-gray-600 hover:text-gray-900 pr-1 select-none">
-              <input
-                type="checkbox"
-                checked={allFilteredSelected}
-                onChange={handleToggleSelectAll}
-                className="w-3.5 h-3.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                title="Select or deselect all files in current view"
-              />
+            <TargetCheckbox
+              checked={allFilteredSelected}
+              onChange={handleToggleSelectAll}
+              className="w-3.5 h-3.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+              wrapperClassName="gap-1.5 text-gray-600 hover:text-gray-900 pr-1 select-none"
+              title="Select or deselect all files in current view"
+            >
               <span className="text-[11px] font-medium hidden sm:inline">Select All</span>
-            </label>
+            </TargetCheckbox>
           )}
 
           <span className="text-gray-400 font-medium whitespace-nowrap">
@@ -286,8 +286,9 @@ export const FileTree: React.FC<FileTreeProps> = ({
           {/* Quick Filters */}
           <div className="flex items-center gap-1 border-l border-gray-200 pl-2 ml-1">
             <button
+              type="button"
               onClick={() => setOfflineOnly(!offlineOnly)}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded text-xs transition-colors ${
+              className={`target-min gap-1 px-2 py-0.5 rounded text-xs transition-colors ${
                 offlineOnly
                   ? 'bg-blue-100 text-blue-700 font-semibold'
                   : 'text-gray-500 hover:bg-gray-200'
@@ -299,8 +300,9 @@ export const FileTree: React.FC<FileTreeProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={handleToggleFavoriteFilter}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded text-xs transition-colors ${
+              className={`target-min gap-1 px-2 py-0.5 rounded text-xs transition-colors ${
                 favoritesActive
                   ? 'bg-amber-100 text-amber-800 font-semibold'
                   : 'text-gray-500 hover:bg-gray-200'

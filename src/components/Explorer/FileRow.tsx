@@ -28,6 +28,8 @@ import {
 } from 'lucide-react';
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
+import { IconButton } from '../ui/IconButton';
+import { TargetCheckbox } from '../ui/TargetCheckbox';
 
 interface FileRowProps {
   file: FileEntry;
@@ -235,22 +237,21 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-3 overflow-hidden">
         {/* Selection Checkbox */}
         {onToggleSelect && !file.is_dir && (
-          <input
-            type="checkbox"
+          <TargetCheckbox
             checked={isSelected}
+            stopPropagation
             onChange={(e) => {
               e.stopPropagation();
               onToggleSelect(file.hash);
             }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+            className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
             aria-label={`Select ${file.name}`}
           />
         )}
 
         {/* Star Button for study prioritization */}
         {!file.is_dir && onToggleStar && (
-          <button
+          <IconButton
             onClick={(e) => {
               e.stopPropagation();
               onToggleStar(file.hash);
@@ -263,7 +264,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                 file.is_starred ? 'text-amber-400 fill-amber-400' : 'hover:text-amber-400'
               }`}
             />
-          </button>
+          </IconButton>
         )}
 
         {file.is_dir ? (
@@ -330,6 +331,7 @@ export const FileRow: React.FC<FileRowProps> = ({
 
             {!file.is_dir && !isOwner && (isScheduledForDeletion || deleteVotes.length > 0) && (
               <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   if (hasVotedKeep) {
@@ -338,7 +340,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     if (onVoteKeep) onVoteKeep(file.hash);
                   }
                 }}
-                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs ${
+                className={`target-min gap-1 px-2 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs ${
                   hasVotedKeep
                     ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-300 hover:bg-emerald-100'
@@ -399,17 +401,17 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-4">
         {/* Rating Controls (Thumbs up / down) */}
         {!file.is_dir && onRate && (
-          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1.5 py-0.5 text-xs text-gray-600">
-            <button
+          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
+            <IconButton
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
-              className="p-0.5 hover:text-emerald-600 transition-colors"
+              className="rounded hover:text-emerald-600 transition-colors"
               title="Helpful study material (+1)"
             >
               <ThumbsUp className="w-3 h-3" />
-            </button>
+            </IconButton>
             <span
               className={`font-mono text-[11px] font-semibold px-0.5 ${
                 (file.net_rating ?? 0) > 0
@@ -421,16 +423,16 @@ export const FileRow: React.FC<FileRowProps> = ({
             >
               {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
             </span>
-            <button
+            <IconButton
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
-              className="p-0.5 hover:text-red-600 transition-colors"
+              className="rounded hover:text-red-600 transition-colors"
               title="Low quality / inaccurate (-1)"
             >
               <ThumbsDown className="w-3 h-3" />
-            </button>
+            </IconButton>
           </div>
         )}
 
@@ -448,7 +450,7 @@ export const FileRow: React.FC<FileRowProps> = ({
           )}
         </div>
 
-        <button
+        <IconButton
           onClick={(e) => {
             e.stopPropagation();
             setMenuOpen(!menuOpen);
@@ -456,7 +458,7 @@ export const FileRow: React.FC<FileRowProps> = ({
           className="p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600"
         >
           <MoreVertical className="w-4 h-4" />
-        </button>
+        </IconButton>
       </div>
 
       {/* Context Menu */}

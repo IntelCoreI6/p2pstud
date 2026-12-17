@@ -43,6 +43,7 @@ import { CacheSlider } from './components/Settings/CacheSlider';
 import { BandwidthSettings } from './components/Settings/BandwidthSettings';
 import { NetworkSettings } from './components/Settings/NetworkSettings';
 import { BackupSettings } from './components/Settings/BackupSettings';
+import { IconButton } from './components/ui/IconButton';
 import { UploadQueueDrawer } from './components/Explorer/UploadQueueDrawer';
 import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
@@ -1780,13 +1781,13 @@ export default function App() {
                         )}
                       </button>
                       {filter.isCustom && (
-                        <button
+                        <IconButton
                           onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 p-1 text-gray-400 hover:text-rose-600 rounded transition-opacity cursor-pointer mr-1"
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-gray-400 hover:text-rose-600 rounded transition-opacity cursor-pointer mr-1"
                           title={`Delete custom filter "${filter.name}"`}
                         >
                           <Trash2 className="w-3 h-3" />
-                        </button>
+                        </IconButton>
                       )}
                     </div>
                   );
@@ -1923,13 +1924,13 @@ export default function App() {
                 >
                   Trusted Network
                 </button>
-                <button
+                <IconButton
                   onClick={() => setDismissedNetworkPrompt(true)}
-                  className="text-gray-400 hover:text-white text-xs px-1 cursor-pointer"
+                  className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
                   title="Dismiss prompt for this session"
                 >
                   ✕
-                </button>
+                </IconButton>
               </div>
             </div>
           )}
@@ -2235,9 +2236,9 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <button onClick={handleDismissUpdateToast} className="text-slate-400 hover:text-white cursor-pointer">
+            <IconButton onClick={handleDismissUpdateToast} className="text-slate-400 hover:text-white rounded cursor-pointer">
               <X className="w-4 h-4" />
-            </button>
+            </IconButton>
           </div>
         </div>
       )}

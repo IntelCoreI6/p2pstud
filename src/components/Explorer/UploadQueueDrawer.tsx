@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { UploadCloud, CheckCircle2, AlertCircle, Loader2, ChevronDown, ChevronUp, X } from 'lucide-react';
 import { UploadItem } from '../../types';
+import { IconButton } from '../ui/IconButton';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
@@ -58,20 +59,20 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-          <button
+          <IconButton
             onClick={() => setIsCollapsed(!isCollapsed)}
             className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors"
             title={isCollapsed ? 'Expand' : 'Collapse'}
           >
             {isCollapsed ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             onClick={onClearAll}
             className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors"
             title="Dismiss all"
           >
             <X className="w-4 h-4" />
-          </button>
+          </IconButton>
         </div>
       </div>
 
@@ -101,13 +102,13 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                   <span className="text-[10px] text-gray-400 font-mono">
                     {formatBytes(item.size_bytes)}
                   </span>
-                  <button
+                  <IconButton
                     onClick={() => onDismiss(item.id)}
-                    className="text-gray-300 hover:text-gray-600 p-0.5 rounded transition-colors"
+                    className="text-gray-300 hover:text-gray-600 rounded transition-colors"
                     title="Dismiss"
                   >
                     <X className="w-3.5 h-3.5" />
-                  </button>
+                  </IconButton>
                 </div>
               </div>
 
