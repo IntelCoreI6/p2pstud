@@ -1,5 +1,52 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { QuickFilter } from '../App';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import App, { QuickFilter } from '../App';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === 'get_setting' && args?.key === 'onboarding_complete') return Promise.resolve('true');
+    if (cmd === 'get_setting') return Promise.resolve(null);
+    if (cmd === 'list_blobs') return Promise.resolve([]);
+    if (cmd === 'list_folders') return Promise.resolve([]);
+    if (cmd === 'get_node_id') return Promise.resolve('test-node-1234567890abcdef');
+    if (cmd === 'get_storage_stats') {
+      return Promise.resolve({
+        used_bytes: 0,
+        quota_bytes: 5 * 1024 * 1024 * 1024,
+        pinned_bytes: 0,
+        peer_count: 1,
+        full_mirror: false,
+        upload_bytes_per_sec: 0,
+        download_bytes_per_sec: 0,
+      });
+    }
+    if (cmd === 'get_peer_status') {
+      return Promise.resolve({ peer_count: 1, peers: [] });
+    }
+    if (cmd === 'get_connection_status') {
+      return Promise.resolve({
+        state: 'connected',
+        relay_connected: true,
+        direct_peers: 1,
+      });
+    }
+    if (cmd === 'get_network_profile') {
+      return Promise.resolve({
+        ssid: null,
+        active_profile: 'Normal',
+        upload_limit_kbps: 0,
+        download_limit_kbps: 0,
+      });
+    }
+    if (cmd === 'get_pending_update') return Promise.resolve(null);
+    return Promise.resolve(null);
+  }),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(() => Promise.resolve(() => {})),
+}));
 
 describe('Quick Filters & Unified Settings Configuration', () => {
   beforeEach(() => {
@@ -77,6 +124,41 @@ describe('Quick Filters & Unified Settings Configuration', () => {
       expect(tabIds).toContain('bandwidth');
       expect(tabIds).toContain('network');
       expect(tabIds).toContain('backup');
+    });
+  });
+
+  describe('Custom Quick Filter Keyboard Accessibility', () => {
+    it('reveals custom quick filter delete button on keyboard focus and deletes filter via Enter', async () => {
+      const user = userEvent.setup();
+      const customFilter: QuickFilter = {
+        id: 'custom-notebooks',
+        name: 'Lab Notebooks',
+        extensions: ['.ipynb', '.py'],
+        isCustom: true,
+      };
+      localStorage.setItem('p2pstud_custom_quick_filters', JSON.stringify([customFilter]));
+
+      render(<App />);
+
+      const filterBtn = await screen.findByRole('button', { name: /^Lab Notebooks$/i });
+      const deleteBtn = screen.getByRole('button', {
+        name: /Delete custom filter Lab Notebooks/i,
+      });
+
+      expect(deleteBtn).toHaveClass('focus-visible:opacity-100');
+      expect(deleteBtn).toHaveClass('group-focus-within:opacity-100');
+      expect(deleteBtn).toHaveClass('focus-visible:ring-2');
+
+      filterBtn.focus();
+      await user.tab();
+      expect(deleteBtn).toHaveFocus();
+
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /^Lab Notebooks$/i })).not.toBeInTheDocument();
+      });
+      expect(JSON.parse(localStorage.getItem('p2pstud_custom_quick_filters') || '[]')).toEqual([]);
     });
   });
 });
