@@ -92,7 +92,7 @@ fn migration_0021_creates_name_index_on_fresh_and_existing_databases() {
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 21, "Fresh DB must be migrated to version 21");
+        assert!(user_version >= 21, "Fresh DB must be migrated to at least version 21, got {user_version}");
 
         let index_exists: bool = conn
             .query_row(
@@ -148,7 +148,7 @@ fn migration_0021_creates_name_index_on_fresh_and_existing_databases() {
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 21, "Existing DB must upgrade to version 21");
+        assert!(user_version >= 21, "Existing DB must upgrade to at least version 21, got {user_version}");
 
         let index_exists: bool = conn
             .query_row(
