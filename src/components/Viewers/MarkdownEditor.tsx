@@ -120,11 +120,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
               <Save className="w-3.5 h-3.5 animate-pulse" /> Saving...
             </span>
           ) : saved ? (
-            <span className="flex items-center text-xs text-green-600 gap-1">
+            <span className="flex items-center text-xs text-status-success gap-1">
               <CheckCircle2 className="w-3.5 h-3.5" /> Saved
             </span>
           ) : (
-            <span className="text-xs text-amber-600">Unsaved changes</span>
+            <span className="text-xs text-status-warning">Unsaved changes</span>
           )}
         </div>
 

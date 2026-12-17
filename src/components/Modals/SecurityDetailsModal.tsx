@@ -95,7 +95,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-black/5 transition-colors"
+            className="p-1.5 rounded-lg text-fg-icon hover:text-gray-600 hover:bg-black/5 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -150,7 +150,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               <span>Reported Security Reasons:</span>
             </div>
             {loading ? (
-              <div className="text-xs text-gray-400 italic py-2">Loading reports...</div>
+              <div className="text-xs text-fg-muted italic py-2">Loading reports...</div>
             ) : reasons.length > 0 ? (
               <div className="space-y-1.5">
                 {reasons.map((reason, idx) => (
