@@ -314,7 +314,7 @@ describe('Accessible Names Across Views', () => {
       </div>
     );
 
-    expect(screen.getByLabelText(/Markdown notes editor/i).tagName).toBe('TEXTAREA');
+    expect(screen.getByLabelText(/Markdown note editor/i).tagName).toBe('TEXTAREA');
     expect(screen.getByRole('button', { name: 'Previous page' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Next page' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Zoom out' })).toBeInTheDocument();
