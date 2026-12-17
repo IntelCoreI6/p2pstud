@@ -394,7 +394,6 @@ pub fn run() {
             commands::storage_cmds::get_app_settings,
             commands::storage_cmds::update_app_settings,
             commands::storage_cmds::set_bandwidth_cap,
-            commands::storage_cmds::set_pause_on_battery,
             commands::storage_cmds::set_battery_mode,
             commands::storage_cmds::set_warn_metered,
             commands::storage_cmds::set_auto_host_public_files,

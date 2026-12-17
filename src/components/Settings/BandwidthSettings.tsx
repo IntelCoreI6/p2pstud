@@ -23,9 +23,6 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
         if (settings?.bandwidth_cap) setBandwidthCap(settings.bandwidth_cap);
         if (settings?.battery_mode) {
           setBatteryMode(settings.battery_mode);
-        } else if (settings?.pause_on_battery !== undefined) {
-          // Migrate older builds that only had the boolean toggle.
-          setBatteryMode(settings.pause_on_battery ? 'pause' : 'normal');
         }
         if (settings?.warn_metered !== undefined) setWarnMetered(settings.warn_metered);
       })
