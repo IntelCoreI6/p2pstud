@@ -39,25 +39,30 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
   const textLayerTaskRef = useRef<pdfjsLib.TextLayer | null>(null);
 
   useEffect(() => {
+    const clearStaleDocument = () => {
+      setPdfDoc(null);
+      setPageDimensions(null);
+      setHasTextLayer(false);
+      setTextLayerReady(false);
+      textLayerRef.current?.replaceChildren();
+    };
+
     if (isLoading) {
       setLoading(true);
       setError(null);
-      setHasTextLayer(false);
-      setTextLayerReady(false);
+      clearStaleDocument();
       return;
     }
     if (!data || data.length === 0) {
       setLoading(false);
       setError('No PDF data provided');
-      setHasTextLayer(false);
-      setTextLayerReady(false);
+      clearStaleDocument();
       return;
     }
 
     setLoading(true);
     setError(null);
-    setHasTextLayer(false);
-    setTextLayerReady(false);
+    clearStaleDocument();
 
     let cancelled = false;
 
@@ -77,6 +82,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
       .catch((err) => {
         if (cancelled) return;
         console.error('Error loading PDF:', err);
+        clearStaleDocument();
         setError('Failed to parse PDF document.');
         setLoading(false);
       });
@@ -330,7 +336,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
         <div
           style={pageWrapperStyle}
           className={`relative shadow-lg bg-white rounded transition-opacity ${
-            loading ? 'opacity-0 pointer-events-none' : 'opacity-100'
+            loading || Boolean(error) || !pdfDoc ? 'opacity-0 pointer-events-none' : 'opacity-100'
           }`}
         >
           <canvas

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -460,6 +460,7 @@ pub struct Database {
     data_dir: PathBuf,
     active_network_secret: Mutex<String>,
     lock_acquisitions: AtomicUsize,
+    network_generation: AtomicU64,
 }
 
 impl Database {
@@ -502,6 +503,7 @@ impl Database {
             data_dir,
             active_network_secret: Mutex::new(initial_secret.clone()),
             lock_acquisitions: AtomicUsize::new(0),
+            network_generation: AtomicU64::new(0),
         };
 
         let _ = db.register_known_network(&initial_secret);
@@ -544,13 +546,27 @@ impl Database {
         .unwrap_or(false)
     }
 
+    /// Monotonic counter incremented atomically whenever `switch_network` swaps the active SQLite connection.
+    pub fn network_generation(&self) -> u64 {
+        self.network_generation.load(Ordering::SeqCst)
+    }
+
+    /// Re-run schema migrations and node-ID canonicalization on the active SQLite connection
+    /// (e.g. immediately after restoring a backup database).
+    pub fn ensure_migrations_current(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        apply_migrations_to_conn(&conn)?;
+        canonicalize_node_ids_in_conn(&conn)?;
+        Ok(())
+    }
+
     /// One-time migration: when the global onboarding marker file is missing, inspect
     /// the active database, both default public database filenames (`p2pstud.db` and
     /// `p2pstud_default.db`), and any databases listed in `known_networks.json`.
     /// If any database records `onboarding_complete = 'true'`, write `'true'` to the
     /// global marker file and mirror it into the active database.
     fn migrate_global_onboarding_complete(&self) {
-        if self.onboarding_complete_path().exists() {
+        if self.read_global_onboarding_complete().is_some() {
             return;
         }
 
@@ -625,26 +641,26 @@ impl Database {
         }
     }
 
-    /// Write a sensitive local state file with owner-only permissions on Unix (AUDIT-59).
+    /// Atomically write a sensitive local state file with owner-only permissions (AUDIT-59).
     fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".p2pstud_tmp_")
+            .tempfile_in(parent)?;
         #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)?;
-            file.write_all(content)?;
-            Ok(())
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            fs::write(path, content)?;
-            Ok(())
+            crate::p2p::identity::restrict_file_to_current_user(tmp.path())?;
         }
+        tmp.write_all(content)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
 
     /// Register a network secret in known_networks.json.
@@ -697,10 +713,11 @@ impl Database {
             );
         }
 
-        // Atomically replace active connection
+        // Atomically replace active connection and advance network_generation under the same lock
         {
             let mut conn_guard = self.conn.lock().unwrap();
             *conn_guard = new_conn;
+            self.network_generation.fetch_add(1, Ordering::SeqCst);
         }
 
         {

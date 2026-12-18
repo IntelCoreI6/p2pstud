@@ -47,6 +47,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   const onCloseRef = useRef(onClose);
   const dismissibleRef = useRef(dismissible);
   const initialFocusRefHolder = useRef(initialFocusRef);
+  const isProgrammaticCloseRef = useRef(false);
 
   onCloseRef.current = onClose;
   dismissibleRef.current = dismissible;
@@ -68,6 +69,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     }
 
     wasOpenRef.current = true;
+    isProgrammaticCloseRef.current = false;
 
     if (!dialog.open) {
       dialog.showModal();
@@ -82,6 +84,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
 
     return () => {
       if (dialog.open) {
+        isProgrammaticCloseRef.current = true;
         dialog.close();
       }
       const previousFocus = previousFocusRef.current;
@@ -99,6 +102,22 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
       // Keep React state as the single source of truth for closing.
       event.preventDefault();
       if (dismissibleRef.current) {
+        onCloseRef.current?.();
+      }
+    };
+
+    const handleClose = () => {
+      if (isProgrammaticCloseRef.current) {
+        isProgrammaticCloseRef.current = false;
+        return;
+      }
+      // Handle Chromium/WebView2 CloseWatcher double-Escape abuse prevention, which
+      // can close <dialog> without firing `cancel`.
+      if (!dismissibleRef.current) {
+        if (!dialog.open) {
+          dialog.showModal();
+        }
+      } else {
         onCloseRef.current?.();
       }
     };
@@ -131,10 +150,12 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     };
 
     dialog.addEventListener('cancel', handleCancel);
+    dialog.addEventListener('close', handleClose);
     dialog.addEventListener('keydown', handleKeyDown);
 
     return () => {
       dialog.removeEventListener('cancel', handleCancel);
+      dialog.removeEventListener('close', handleClose);
       dialog.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen]);

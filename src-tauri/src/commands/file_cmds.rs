@@ -423,11 +423,26 @@ pub async fn read_file_bytes(
     Ok(tauri::ipc::Response::new(data))
 }
 
+/// Maximum file size allowed for full in-memory binary IPC reads (`read_file_bytes`).
+/// Larger files should be opened via `open_file_with_default_app` or exported via
+/// `download_file_to_downloads` to avoid OOM crashes in the backend or WebView.
+const MAX_IN_MEMORY_READ_BYTES: u64 = 256 * 1024 * 1024;
+
 pub(crate) async fn read_file_bytes_impl(
     state: &AppState,
     hash: String,
 ) -> Result<Vec<u8>, String> {
     check_read_file_access(&state.db, &hash)?;
+
+    if let Ok(Some(rec)) = get_blob(&state.db, &hash) {
+        if rec.size_bytes > MAX_IN_MEMORY_READ_BYTES {
+            return Err(format!(
+                "File is too large for in-app preview ({} MB; limit {} MB). Use 'Open with default app' or 'Download' instead.",
+                rec.size_bytes / (1024 * 1024),
+                MAX_IN_MEMORY_READ_BYTES / (1024 * 1024),
+            ));
+        }
+    }
 
     // Update access timestamp (LRU tracking).
     let _ = touch_blob(&state.db, &hash);
@@ -989,13 +1004,24 @@ pub(crate) async fn export_file_impl(
 }
 
 /// Read a blob from the running engine, the preloaded store, or local disk fallback.
+/// Returns `None` if the blob is absent locally or exceeds `MAX_IN_MEMORY_READ_BYTES`.
 async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec<u8>> {
     if let Some(engine) = state.snapshot_engine().await {
+        if let Some(size) = crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &hash).await {
+            if size > MAX_IN_MEMORY_READ_BYTES {
+                return None;
+            }
+        }
         if let Ok(bytes) = engine.store.blobs().get_bytes(hash).await {
             return Some(bytes.to_vec());
         }
     }
     if let Some(store) = state.snapshot_store().await {
+        if let Some(size) = crate::storage::hosting_worker::get_cached_blob_size(&store, &hash).await {
+            if size > MAX_IN_MEMORY_READ_BYTES {
+                return None;
+            }
+        }
         if let Ok(bytes) = store.blobs().get_bytes(hash).await {
             return Some(bytes.to_vec());
         }
@@ -1006,15 +1032,20 @@ async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec
     let blob_dir = state.db.resolve_blob_dir();
     let disk_file = blob_dir.join("data").join(format!("{hash_hex}.data"));
     let fallback_disk_file = blob_dir.join(format!("{hash_hex}.data"));
-    let found_path = if disk_file.exists() {
+    let found_path = if tokio::fs::try_exists(&disk_file).await.unwrap_or(false) {
         Some(disk_file)
-    } else if fallback_disk_file.exists() {
+    } else if tokio::fs::try_exists(&fallback_disk_file).await.unwrap_or(false) {
         Some(fallback_disk_file)
     } else {
         None
     };
 
     if let Some(path) = found_path {
+        if let Ok(meta) = tokio::fs::metadata(&path).await {
+            if meta.len() > MAX_IN_MEMORY_READ_BYTES {
+                return None;
+            }
+        }
         if let Ok(bytes) = tokio::fs::read(&path).await {
             // SECURITY (AUDIT-35): Always verify BLAKE3 integrity on disk fallback before
             // trusting, returning, or re-indexing bytes.
@@ -1023,9 +1054,9 @@ async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec
                 let _ = tokio::fs::remove_file(&path).await;
                 return None;
             }
-            // Auto-heal / re-index into store
+            // Auto-heal / re-index into store from disk path without duplicating the in-memory buffer
             if let Some(engine) = state.snapshot_engine().await {
-                let _ = engine.store.blobs().add_bytes(bytes::Bytes::copy_from_slice(&bytes)).await;
+                let _ = engine.store.blobs().add_path(&path).await;
             }
             let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_hex);
             return Some(bytes);
@@ -1420,11 +1451,12 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
         }
         "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" => {
             const MAX_DOC_ZIP_ENTRIES: usize = 4096;
+            const MAX_CONTENT_TYPES_BYTES: u64 = 1024 * 1024;
             if data.len() < 4 || &data[0..4] != b"PK\x03\x04" {
                 return true;
             }
             // SECURITY (AUDIT-52): Inspect ZIP entries of OOXML/ODF docs for embedded VBA/Basic/XLM
-            // macros, ActiveX controls, embedded OLE objects, oversized archives, or unreadable entries;
+            // macros, ActiveX controls, embedded OLE/object payloads, oversized archives, or unreadable entries;
             // fail closed on any violation or error.
             let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
                 return true;
@@ -1433,17 +1465,49 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
                 return true;
             }
             for idx in 0..archive.len() {
-                let Ok(entry) = archive.by_index(idx) else {
+                let Ok(mut entry) = archive.by_index(idx) else {
                     return true;
                 };
                 if std::str::from_utf8(entry.name_raw()).is_err() {
                     return true;
                 }
-                let Ok(raw_name) = entry.name() else {
+                let Ok(raw_name) = entry.name().map(str::to_string) else {
                     return true;
                 };
                 if is_disallowed_doc_archive_entry(&raw_name) {
                     return true;
+                }
+                // Inspect OOXML `[Content_Types].xml` for macro/ActiveX/OLE content types
+                // declared at non-standard entry paths.
+                if raw_name
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case("[Content_Types].xml")
+                {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    if entry
+                        .by_ref()
+                        .take(MAX_CONTENT_TYPES_BYTES + 1)
+                        .read_to_end(&mut buf)
+                        .is_err()
+                    {
+                        return true;
+                    }
+                    if buf.len() as u64 > MAX_CONTENT_TYPES_BYTES {
+                        return true;
+                    }
+                    let Ok(xml_str) = std::str::from_utf8(&buf) else {
+                        return true;
+                    };
+                    let lower = xml_str.to_ascii_lowercase();
+                    if lower.contains("macrosheet")
+                        || lower.contains("vbaproject")
+                        || lower.contains("activex")
+                        || lower.contains("oleobject")
+                    {
+                        return true;
+                    }
                 }
             }
             false
@@ -1480,6 +1544,8 @@ fn is_disallowed_doc_archive_entry(raw_name: &str) -> bool {
         || ename.contains("/dialogsheets/")
         || ename.starts_with("activex/")
         || ename.contains("/activex/")
+        || ename.starts_with("embeddings/")
+        || ename.contains("/embeddings/")
         || ename.contains("oleobject")
 }
 

@@ -28,9 +28,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   // Load content if hash provided
   useEffect(() => {
     if (!hash) return;
+    let cancelled = false;
     setLoading(true);
     readFileBytes(hash)
       .then((bytes) => {
+        if (cancelled) return;
         if (bytes && bytes.length > 0) {
           const text = new TextDecoder().decode(bytes);
           setContent(text);
@@ -38,13 +40,25 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         setLoading(false);
       })
       .catch((err) => {
+        if (cancelled) return;
         console.error('Failed to load markdown file:', err);
         setLoading(false);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [hash]);
 
   // Debounced auto-save
-  const timerRef = useRef<any>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const text = e.target.value;

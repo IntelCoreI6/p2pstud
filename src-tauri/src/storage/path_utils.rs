@@ -385,12 +385,31 @@ impl DiskSizeCache {
         }
     }
 
+    /// Return the current invalidation generation counter.
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
     /// Record a freshly computed directory size directly into the cache.
     pub fn update(&self, blob_dir: PathBuf, bytes: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.bytes = bytes;
             guard.cached_dir = Some(blob_dir);
             guard.dirty = false;
+            guard.last_refreshed = Some(std::time::Instant::now());
+            guard.refresh_in_flight = false;
+        }
+    }
+
+    /// Record a freshly computed directory size only if no concurrent invalidation occurred
+    /// since `expected_generation` was captured before the directory scan.
+    pub fn update_if_current(&self, blob_dir: PathBuf, bytes: u64, expected_generation: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.bytes = bytes;
+            guard.cached_dir = Some(blob_dir);
+            if guard.generation == expected_generation {
+                guard.dirty = false;
+            }
             guard.last_refreshed = Some(std::time::Instant::now());
             guard.refresh_in_flight = false;
         }

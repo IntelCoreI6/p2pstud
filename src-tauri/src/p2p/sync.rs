@@ -1305,9 +1305,10 @@ struct PeerSyncGuard {
 
 impl Drop for PeerSyncGuard {
     fn drop(&mut self) {
-        if let Ok(mut lock) = peer_sync_states().lock() {
-            lock.release(&self.peer_id, self.token);
-        }
+        let mut lock = peer_sync_states()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lock.release(&self.peer_id, self.token);
     }
 }
 
@@ -1327,9 +1328,10 @@ fn try_acquire_peer_sync_guard(
 /// Record that a catalog sync with `peer_id` completed successfully right now.
 pub fn record_peer_synced(peer_id: iroh::EndpointId) {
     let now = std::time::Instant::now();
-    if let Ok(mut lock) = peer_sync_states().lock() {
-        lock.record_synced_at(peer_id, now);
-    }
+    let mut lock = peer_sync_states()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    lock.record_synced_at(peer_id, now);
 }
 
 /// Fast non-mutating check whether a peer is currently eligible for a background sync.
@@ -1349,9 +1351,10 @@ pub fn clear_active_peers() {
     if let Ok(mut lock) = authenticated_swarm_peers().write() {
         lock.clear();
     }
-    if let Ok(mut lock) = peer_sync_states().lock() {
-        lock.clear();
-    }
+    let mut lock = peer_sync_states()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    lock.clear();
 }
 
 /// Check whether `peer_id` has authenticated on the active swarm sync ALPN (AUDIT-27).
@@ -1977,6 +1980,36 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
 
 /// Broadcast a catalog mutation event to all actively connected swarm peers.
 pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: SyncMessage) {
+    broadcast_catalog_event_inner(endpoint, None, alpn, msg).await;
+}
+
+/// Broadcast a catalog mutation event to all actively connected swarm peers, performing
+/// mutual private-swarm authentication when `network_secret` is configured so broadcasts
+/// succeed even after a remote peer restarts.
+pub async fn broadcast_catalog_event_with_db(
+    endpoint: &Endpoint,
+    db: &Database,
+    alpn: &[u8],
+    msg: SyncMessage,
+) {
+    let secret = db
+        .get_setting("network_secret")
+        .unwrap_or_default()
+        .unwrap_or_default();
+    let opt_secret = if secret.trim().is_empty() {
+        None
+    } else {
+        Some(secret)
+    };
+    broadcast_catalog_event_inner(endpoint, opt_secret, alpn, msg).await;
+}
+
+async fn broadcast_catalog_event_inner(
+    endpoint: &Endpoint,
+    network_secret: Option<String>,
+    alpn: &[u8],
+    msg: SyncMessage,
+) {
     let bytes = match serde_json::to_vec(&msg) {
         Ok(b) => b,
         Err(_) => return,
@@ -1996,6 +2029,7 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
     let local_addr = endpoint.addr();
     let relay_only = crate::p2p::network_profile::is_campus_stealth_active();
     let local_relays: Vec<iroh::RelayUrl> = local_addr.relay_urls().cloned().collect();
+    let our_id = endpoint.id();
 
     for peer_id in peers {
         let mut peer_addr = EndpointAddr::new(peer_id);
@@ -2013,10 +2047,58 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
         let ep = endpoint.clone();
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
+        let secret_opt = network_secret.clone();
         tokio::spawn(async move {
             let task_timeout = std::time::Duration::from_secs(10);
             let res = tokio::time::timeout(task_timeout, async move {
                 if let Ok(conn) = ep.connect(peer_addr, &proto).await {
+                    if let Some(ref secret) = secret_opt {
+                        let my_id_str = our_id.to_string();
+                        let peer_id_str = peer_id.to_string();
+                        let nonce = SecretKey::generate().to_bytes();
+                        let client_mac = compute_swarm_auth_mac(
+                            secret,
+                            "client",
+                            &my_id_str,
+                            &peer_id_str,
+                            &nonce,
+                        );
+                        let auth_ok = async {
+                            let (mut auth_send, mut auth_recv) = conn.open_bi().await.ok()?;
+                            let challenge = SyncMessage::SwarmAuthChallenge {
+                                nonce_hex: hex::encode(nonce),
+                                client_mac_hex: hex::encode(client_mac),
+                            };
+                            let challenge_bytes = serde_json::to_vec(&challenge).ok()?;
+                            auth_send.write_all(&challenge_bytes).await.ok()?;
+                            let _ = auth_send.finish();
+                            let reply_bytes = auth_recv.read_to_end(16 * 1024).await.ok()?;
+                            let SyncMessage::SwarmAuthResponse { server_mac_hex } =
+                                serde_json::from_slice::<SyncMessage>(&reply_bytes).ok()?
+                            else {
+                                return None;
+                            };
+                            if verify_swarm_auth_mac(
+                                secret,
+                                "server",
+                                &my_id_str,
+                                &peer_id_str,
+                                &nonce,
+                                &server_mac_hex,
+                            ) {
+                                Some(())
+                            } else {
+                                None
+                            }
+                        }
+                        .await
+                        .is_some();
+                        if !auth_ok {
+                            conn.close(2u32.into(), b"unauthorized_swarm_peer");
+                            return false;
+                        }
+                        record_authenticated_swarm_peer(peer_id);
+                    }
                     if let Ok((mut send, _)) = conn.open_bi().await {
                         let len = payload.len() as u64;
                         let _ = send.write_all(&payload).await;

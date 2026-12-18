@@ -420,100 +420,98 @@ export default function App() {
 
   // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication)
   useEffect(() => {
-    let unlistenProfile: (() => void) | undefined;
-    let unlistenSsid: (() => void) | undefined;
-    let unlistenScarcity: (() => void) | undefined;
-
-    listen<NetworkProfileInfo>('network-profile-changed', (e) => {
-      setNetworkProfile(e.payload);
-    }).then((un) => {
-      unlistenProfile = un;
-    });
-
-    listen<{ ssid: string }>('network-new-ssid', (e) => {
-      refreshNetworkProfile();
-      setToastMessage(`Connected to new network: ${e.payload.ssid}`);
-      setTimeout(() => setToastMessage(null), 5000);
-    }).then((un) => {
-      unlistenSsid = un;
-    });
-
-    listen<{ hash: string }>('scarcity-replicated', () => {
-      setToastMessage(`Defended rare file! Cached endangered sole-seed file.`);
-      setTimeout(() => setToastMessage(null), 5000);
-      loadWorkspaceFiles();
-      refetchStats();
-    }).then((un) => {
-      unlistenScarcity = un;
-    });
-
-    let unlistenUpdate: (() => void) | undefined;
-    let unlistenUpdateDownloaded: (() => void) | undefined;
-    let unlistenDownloadProgress: (() => void) | undefined;
-    let unlistenQuitRequested: (() => void) | undefined;
-    let unlistenDbSwitched: (() => void) | undefined;
-
-    listen('network-database-switched', () => {
-      loadWorkspaceFiles();
-      loadWorkspaceFolders();
-      refetchStats();
-      refreshNetworkProfile();
-      setToastMessage('Switched active network database');
-      setTimeout(() => setToastMessage(null), 4000);
-    }).then((un) => {
-      unlistenDbSwitched = un;
-    });
-
-    listen<UpdateInfo>('update-available', (e) => {
-      setAvailableUpdate(e.payload);
-    }).then((un) => {
-      unlistenUpdate = un;
-    });
-
-    listen<UpdateDownloadProgress>('update-download-progress', (e) => {
-      setDownloadProgress(e.payload);
-    }).then((un) => {
-      unlistenDownloadProgress = un;
-    });
-
-    listen('update-downloaded', () => {
-      setIsUpdatePending(true);
-      setDownloadProgress(null);
-    }).then((un) => {
-      unlistenUpdateDownloaded = un;
-    });
-
-    listen('app-quit-requested', async () => {
-      try {
-        const soleSeeds = await invoke<any[]>('get_sole_seed_files');
-        const pending = await invoke<string | null>('get_setting', { key: 'update_pending' });
-        const isPending = pending === 'true';
-
-        if ((!soleSeeds || soleSeeds.length === 0) && !isPending) {
-          // Not the only one seeding and no update pending: cleanly quit
-          await invoke('confirm_app_exit', { installUpdate: false });
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    const trackUnlisten = (promise: Promise<() => void>) => {
+      promise.then((un) => {
+        if (!active) {
+          un();
         } else {
-          // Only one seeding or update pending: open warning popup
-          setSoleSeedsOnQuit(soleSeeds || []);
-          setIsUpdatePending(isPending);
+          unlisteners.push(un);
+        }
+      });
+    };
+
+    trackUnlisten(
+      listen<NetworkProfileInfo>('network-profile-changed', (e) => {
+        setNetworkProfile(e.payload);
+      })
+    );
+
+    trackUnlisten(
+      listen<{ ssid: string }>('network-new-ssid', (e) => {
+        refreshNetworkProfile();
+        setToastMessage(`Connected to new network: ${e.payload.ssid}`);
+        setTimeout(() => setToastMessage(null), 5000);
+      })
+    );
+
+    trackUnlisten(
+      listen<{ hash: string }>('scarcity-replicated', () => {
+        setToastMessage(`Defended rare file! Cached endangered sole-seed file.`);
+        setTimeout(() => setToastMessage(null), 5000);
+        loadWorkspaceFiles();
+        refetchStats();
+      })
+    );
+
+    trackUnlisten(
+      listen('network-database-switched', () => {
+        loadWorkspaceFiles();
+        loadWorkspaceFolders();
+        refetchStats();
+        refreshNetworkProfile();
+        setToastMessage('Switched active network database');
+        setTimeout(() => setToastMessage(null), 4000);
+      })
+    );
+
+    trackUnlisten(
+      listen<UpdateInfo>('update-available', (e) => {
+        setAvailableUpdate(e.payload);
+      })
+    );
+
+    trackUnlisten(
+      listen<UpdateDownloadProgress>('update-download-progress', (e) => {
+        setDownloadProgress(e.payload);
+      })
+    );
+
+    trackUnlisten(
+      listen('update-downloaded', () => {
+        setIsUpdatePending(true);
+        setDownloadProgress(null);
+      })
+    );
+
+    trackUnlisten(
+      listen('app-quit-requested', async () => {
+        try {
+          const soleSeeds = await invoke<any[]>('get_sole_seed_files');
+          const pending = await invoke<string | null>('get_setting', { key: 'update_pending' });
+          const isPending = pending === 'true';
+
+          if ((!soleSeeds || soleSeeds.length === 0) && !isPending) {
+            // Not the only one seeding and no update pending: cleanly quit
+            await invoke('confirm_app_exit', { installUpdate: false });
+          } else {
+            // Only one seeding or update pending: open warning popup
+            setSoleSeedsOnQuit(soleSeeds || []);
+            setIsUpdatePending(isPending);
+            setShowQuitModal(true);
+          }
+        } catch (_) {
           setShowQuitModal(true);
         }
-      } catch (_) {
-        setShowQuitModal(true);
-      }
-    }).then((un) => {
-      unlistenQuitRequested = un;
-    });
+      })
+    );
 
     return () => {
-      if (unlistenProfile) unlistenProfile();
-      if (unlistenSsid) unlistenSsid();
-      if (unlistenScarcity) unlistenScarcity();
-      if (unlistenUpdate) unlistenUpdate();
-      if (unlistenUpdateDownloaded) unlistenUpdateDownloaded();
-      if (unlistenDownloadProgress) unlistenDownloadProgress();
-      if (unlistenQuitRequested) unlistenQuitRequested();
-      if (unlistenDbSwitched) unlistenDbSwitched();
+      active = false;
+      for (const un of unlisteners) {
+        un();
+      }
     };
   }, []);
 
@@ -1780,7 +1778,7 @@ export default function App() {
           const mainEl = document.getElementById('main-content');
           mainEl?.focus();
         }}
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:bg-blue-700 focus:text-white focus:rounded-lg focus:shadow-lg focus:text-sm focus:font-semibold focus:outline-none focus:ring-2 focus:ring-white focus:ring-offset-2 focus:ring-offset-blue-700"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:bg-blue-700 focus:text-white focus:rounded-lg focus:shadow-lg focus:text-sm focus:font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-blue-700"
       >
         Skip to main content
       </a>
@@ -1959,7 +1957,7 @@ export default function App() {
             isNavDrawerOpen
               ? 'fixed inset-y-0 left-0 z-40 flex w-64 max-w-[85vw] shadow-xl'
               : 'hidden'
-          } md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto focus:outline-none`}
+          } md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto`}
         >
           <div className="space-y-6">
             <div className="md:hidden flex items-center justify-between px-3 pb-2 border-b border-gray-200">
@@ -2176,7 +2174,7 @@ export default function App() {
         <main
           id="main-content"
           tabIndex={-1}
-          className="flex-1 flex flex-col bg-white min-w-0 md:overflow-hidden focus:outline-none"
+          className="flex-1 flex flex-col bg-white min-w-0 md:overflow-hidden"
         >
           {/* Top Banners */}
           <SoleSeedBanner
@@ -2320,7 +2318,7 @@ export default function App() {
           {currentView === 'pdf' && (
             <ViewerErrorBoundary
               viewerName="PDF viewer"
-              resetKey={`pdf-${viewerRetryKey}`}
+              resetKey={`pdf-${selectedHash ?? ''}-${viewerRetryKey}`}
               onRetry={handleRetryPdfViewer}
               onClose={() => setCurrentView('explorer')}
             >
@@ -2337,7 +2335,7 @@ export default function App() {
           {currentView === 'markdown' && (
             <ViewerErrorBoundary
               viewerName="Markdown editor"
-              resetKey={`markdown-${viewerRetryKey}`}
+              resetKey={`markdown-${markdownHash ?? ''}-${viewerRetryKey}`}
               onRetry={handleRetryMarkdownEditor}
               onClose={() => setCurrentView('explorer')}
             >

@@ -1084,6 +1084,7 @@ pub fn ingest_remote_catalog_batch(
     const MAX_REMOTE_BLOB_SIZE: u64 = 10 * 1024 * 1024 * 1024;
     const MAX_UNCACHED_PER_OWNER: i64 = 500;
 
+    let expected_network_gen = db.network_generation();
     let canon_sender = sender_peer_id.map(crate::storage::db::to_canonical_node_id);
 
     // Pre-validate and sanitize all records outside the SQLite mutex.
@@ -1133,6 +1134,10 @@ pub fn ingest_remote_catalog_batch(
     for chunk in prepared.chunks(SYNC_BATCH_CHUNK_SIZE) {
         let now = now_unix();
         let mut conn = db.lock();
+        if db.network_generation() != expected_network_gen {
+            tracing::warn!("Aborting catalog batch ingestion: active network switched mid-sync");
+            break;
+        }
         let tx = conn.transaction()?;
 
         for rec in chunk {
@@ -1337,6 +1342,7 @@ pub fn ingest_remote_tombstones_batch(
     }
 
     // Compute network domain and verify cryptographic signatures BEFORE acquiring db.lock().
+    let expected_network_gen = db.network_generation();
     let net_domain = crate::p2p::sync::get_network_domain(db);
     let now = now_unix();
 
@@ -1381,6 +1387,10 @@ pub fn ingest_remote_tombstones_batch(
 
     for chunk in verified.chunks(SYNC_BATCH_CHUNK_SIZE) {
         let mut conn = db.lock();
+        if db.network_generation() != expected_network_gen {
+            tracing::warn!("Aborting tombstone batch ingestion: active network switched mid-sync");
+            break;
+        }
         let tx = conn.transaction()?;
 
         for t in chunk {
@@ -1769,6 +1779,29 @@ pub fn oldest_unpinned_for_node(
 
     hydrate_blob_records(&conn, &mut records, local_node_id, now)?;
     Ok(records)
+}
+
+/// Lightweight single-query authorization check for serving a blob over `iroh_blobs`.
+/// Returns `Ok(true)` only when the hash is present in the active network's `local_blobs`,
+/// is NOT actively quarantined, is NOT locally blocked in `blocked_blobs`, and is NOT
+/// tombstoned in `deleted_blobs`.
+pub fn is_blob_authorized_for_serving(db: &Database, hash: &str) -> Result<bool> {
+    let now = now_unix();
+    let conn = db.lock();
+    let authorized: bool = conn
+        .prepare_cached(
+            "SELECT 1
+             FROM local_blobs b
+             WHERE b.hash = ?1
+               AND NOT (b.is_quarantined = 1 AND (b.quarantine_expires_at IS NULL OR b.quarantine_expires_at > ?2))
+               AND NOT EXISTS (SELECT 1 FROM blocked_blobs bl WHERE bl.hash = b.hash)
+               AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)
+             LIMIT 1",
+        )?
+        .query_row(params![hash, now], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    Ok(authorized)
 }
 
 /// Look up a single blob by hash.

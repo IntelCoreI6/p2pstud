@@ -119,6 +119,7 @@ pub async fn run_eviction_pass_with_cache(
     let low_mark = (quota as f64 * EVICTION_LOW_WATERMARK) as u64;
 
     let blob_dir = db.resolve_blob_dir();
+    let scan_gen = disk_size_cache.map(|c| c.generation());
     let scan_dir = blob_dir.clone();
     let disk_bytes = tokio::task::spawn_blocking(move || {
         crate::storage::path_utils::calculate_dir_size(&scan_dir)
@@ -155,6 +156,8 @@ pub async fn run_eviction_pass_with_cache(
         if let Some(cache) = disk_size_cache {
             if orphans_freed > 0 {
                 cache.refresh_now(blob_dir).await;
+            } else if let Some(expected_gen) = scan_gen {
+                cache.update_if_current(blob_dir, disk_bytes, expected_gen);
             } else {
                 cache.update(blob_dir, disk_bytes);
             }
@@ -238,6 +241,8 @@ pub async fn run_eviction_pass_with_cache(
     if let Some(cache) = disk_size_cache {
         if deleted > 0 || orphans_freed > 0 {
             cache.refresh_now(blob_dir).await;
+        } else if let Some(expected_gen) = scan_gen {
+            cache.update_if_current(blob_dir, disk_bytes, expected_gen);
         } else {
             cache.update(blob_dir, disk_bytes);
         }

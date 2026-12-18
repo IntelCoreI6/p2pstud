@@ -253,6 +253,21 @@ pub async fn restore_app_backup(
             let _ = std::fs::copy(&active_db_path, backup_bak);
         }
 
+        // Snapshot local blocklist entries so restoring a backup cannot silently unblock
+        // files the user previously marked as harmful/unwanted.
+        let preserved_blocked: Vec<(String, Option<String>, i64)> = {
+            let conn = db.lock();
+            let mut rows_out = Vec::new();
+            if let Ok(mut stmt) = conn.prepare("SELECT hash, file_name, blocked_at FROM blocked_blobs") {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+                    for row in rows.flatten() {
+                        rows_out.push(row);
+                    }
+                }
+            }
+            rows_out
+        };
+
         if let Some(db_data) = db_bytes {
             let temp_staging_path = data_dir.join("p2pstud_restore_staging.tmp");
             std::fs::write(&temp_staging_path, &db_data)
@@ -279,6 +294,20 @@ pub async fn restore_app_backup(
                     .map_err(|e| format!("Failed copying restored database pages: {e}"))?;
             }
             let _ = std::fs::remove_file(&temp_staging_path);
+
+            // Apply any pending schema migrations on the restored database immediately
+            // and re-apply previously blocked hashes.
+            db.ensure_migrations_current()
+                .map_err(|e| format!("Failed migrating restored database: {e}"))?;
+            if !preserved_blocked.is_empty() {
+                let conn = db.lock();
+                for (hash, file_name, blocked_at) in &preserved_blocked {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO blocked_blobs(hash, file_name, blocked_at) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![hash, file_name, blocked_at],
+                    );
+                }
+            }
         }
 
         if let Some(key_data) = key_bytes {
@@ -612,6 +641,9 @@ fn clear_all_untrusted_restored_settings(db: &Database) {
     ] {
         let _ = db.delete_setting(key);
     }
+    // Re-align `settings.network_secret` with the active database's network secret so a crafted
+    // backup cannot silently redirect the node to another swarm or bypass `auto_host_public_files`.
+    let _ = db.set_setting("network_secret", &db.active_network_secret());
     let _ = db.clear_network_ssid_rules();
     crate::p2p::network_profile::set_campus_stealth_flag(true);
     crate::p2p::network_profile::invalidate_ssid_cache();

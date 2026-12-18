@@ -11,7 +11,8 @@ use rand::RngExt;
 use tokio::sync::RwLock;
 
 use crate::p2p::engine::IrohEngine;
-use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
+use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
+use crate::storage::path_utils::DiskSizeCache;
 use crate::storage::blob_tracker::delete_blob;
 use crate::storage::db::Database;
 
@@ -100,8 +101,9 @@ pub async fn run_lifecycle_pruning_pass(
             // Broadcast deletion to peers if engine is running
             if let Some(eng) = engine {
                 let our_id = eng.node_id().to_string();
-                broadcast_catalog_event(
+                broadcast_catalog_event_with_db(
                     &eng.endpoint,
+                    db,
                     &eng.sync_alpn,
                     SyncMessage::FileDeleted {
                         hash: hash_str,
@@ -120,6 +122,7 @@ pub async fn run_lifecycle_pruning_pass(
 pub fn spawn_lifecycle_pruning_worker(
     db: Arc<Database>,
     engine_lock: Arc<RwLock<Option<IrohEngine>>>,
+    disk_size_cache: Arc<DiskSizeCache>,
 ) {
     tokio::spawn(async move {
         // Jitter initial start between 0 and 3600 seconds to stagger swarm nodes
@@ -134,8 +137,15 @@ pub fn spawn_lifecycle_pruning_worker(
                 let guard = engine_lock.read().await;
                 guard.clone()
             };
-            if let Err(err) = run_lifecycle_pruning_pass(&db, engine_opt.as_ref()).await {
-                tracing::warn!("Lifecycle pruning pass error: {err:#}");
+            match run_lifecycle_pruning_pass(&db, engine_opt.as_ref()).await {
+                Ok(purged) => {
+                    if !purged.is_empty() {
+                        disk_size_cache.mark_dirty();
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Lifecycle pruning pass error: {err:#}");
+                }
             }
         }
     });

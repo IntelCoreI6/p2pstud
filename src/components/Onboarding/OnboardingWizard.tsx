@@ -17,6 +17,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
   const [mode, setMode] = useState<'select' | 'simple' | 'advanced'>('select');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [initialPassphrase, setInitialPassphrase] = useState<string>('');
+  const [existingSettings, setExistingSettings] = useState<AppSettings | null>(null);
   const titleId = useId();
   const dismissible = Boolean(onCancel);
 
@@ -25,11 +26,14 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
     (async () => {
       try {
         const appSettings = await invoke<AppSettings>('get_app_settings');
-        if (!cancelled && typeof appSettings?.network_secret === 'string') {
-          setInitialPassphrase(appSettings.network_secret.trim());
+        if (!cancelled && appSettings) {
+          setExistingSettings(appSettings);
+          if (typeof appSettings.network_secret === 'string') {
+            setInitialPassphrase(appSettings.network_secret.trim());
+          }
         }
       } catch {
-        // Ignore load failure and fall back to empty initial passphrase
+        // Ignore load failure and fall back to defaults
       }
     })();
     return () => {
@@ -79,10 +83,15 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
         await invoke('set_bandwidth_cap', { cap: settings.bandwidthCap });
       }
 
-      const batteryMode = settings.pauseOnBattery === false ? 'normal' : 'pause';
+      const effectiveBatteryMode =
+        settings.pauseOnBattery !== undefined
+          ? settings.pauseOnBattery === false
+            ? 'normal'
+            : 'pause'
+          : existingSettings?.battery_mode || 'pause';
 
       if (settings.pauseOnBattery !== undefined) {
-        await invoke('set_battery_mode', { mode: batteryMode });
+        await invoke('set_battery_mode', { mode: effectiveBatteryMode });
       }
 
       if (settings.warnMetered !== undefined) {
@@ -93,14 +102,29 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
       // Persist all current app settings in one go (switches network DB first, validates relay URL)
       await invoke('update_app_settings', {
         settings: {
-          relay_url: settings.relayUrl || 'https://euc1-1.relay.n0.iroh.link/',
-          cache_limit_bytes: settings.cacheQuotaBytes || 5368709120,
-          full_mirror: Boolean(settings.fullMirror),
+          relay_url:
+            settings.relayUrl ||
+            existingSettings?.relay_url ||
+            'https://euc1-1.relay.n0.iroh.link/',
+          cache_limit_bytes:
+            settings.cacheQuotaBytes ??
+            existingSettings?.cache_limit_bytes ??
+            5368709120,
+          full_mirror:
+            settings.fullMirror !== undefined
+              ? Boolean(settings.fullMirror)
+              : Boolean(existingSettings?.full_mirror),
           network_secret: effectiveNetworkSecret,
           onboarding_complete: 'true',
-          bandwidth_cap: settings.bandwidthCap || '512kb',
-          battery_mode: batteryMode,
-          warn_metered: settings.warnMetered !== undefined ? settings.warnMetered : true,
+          bandwidth_cap:
+            settings.bandwidthCap || existingSettings?.bandwidth_cap || '512kb',
+          battery_mode: effectiveBatteryMode,
+          warn_metered:
+            settings.warnMetered !== undefined
+              ? settings.warnMetered
+              : existingSettings?.warn_metered !== undefined
+                ? existingSettings.warn_metered
+                : true,
         },
       });
       onComplete();

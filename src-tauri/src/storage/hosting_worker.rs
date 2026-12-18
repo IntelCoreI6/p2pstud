@@ -11,7 +11,8 @@ use tokio::sync::RwLock;
 
 use crate::p2p::bandwidth::BandwidthTracker;
 use crate::p2p::engine::IrohEngine;
-use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
+use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
+use crate::storage::path_utils::DiskSizeCache;
 use crate::storage::blob_tracker::{list_all_blobs_for_node, touch_blob, BlobRecord};
 use crate::storage::db::Database;
 
@@ -173,10 +174,12 @@ pub async fn run_hosting_fill_pass(
         },
         |hash| {
             let engine = engine.clone();
+            let db = db.clone();
             let my_node_id = my_node_id.clone();
             async move {
-                broadcast_catalog_event(
+                broadcast_catalog_event_with_db(
                     &engine.endpoint,
+                    &db,
                     &engine.sync_alpn,
                     SyncMessage::FileSeeded {
                         hash,
@@ -343,6 +346,7 @@ pub fn spawn_hosting_worker(
     db: Arc<Database>,
     engine_lock: Arc<RwLock<Option<IrohEngine>>>,
     bandwidth: Arc<BandwidthTracker>,
+    disk_size_cache: Arc<DiskSizeCache>,
 ) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(HOSTING_CHECK_INTERVAL_SECS));
@@ -355,8 +359,15 @@ pub fn spawn_hosting_worker(
                 guard.clone()
             };
             if let Some(engine) = engine_opt {
-                if let Err(e) = run_hosting_fill_pass(&db, &engine, Some(&bandwidth)).await {
-                    tracing::debug!("Hosting worker pass note: {:#}", e);
+                match run_hosting_fill_pass(&db, &engine, Some(&bandwidth)).await {
+                    Ok(downloaded) => {
+                        if downloaded > 0 {
+                            disk_size_cache.mark_dirty();
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!("Hosting worker pass note: {:#}", e);
+                    }
                 }
             }
         }

@@ -178,12 +178,84 @@ function stripRustComments(source: string): string {
 }
 
 /**
- * Truncate a Rust file before `#[cfg(test)]` so unit-test-only code is excluded
- * from production IPC contract checks.
+ * Strip `#[cfg(test)]` items/modules from a Rust file (preserving line count)
+ * so unit-test-only code is excluded from production IPC contract checks even
+ * when `#[cfg(test)]` helper methods appear before production code (e.g. `lib.rs`).
  */
 function stripRustTestSection(source: string): string {
-  const match = /\n\s*#\[cfg\(test\)\]/.exec(source);
-  return match ? source.slice(0, match.index) : source;
+  const len = source.length;
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const attrIdx = source.indexOf('#[cfg(test)]', i);
+    if (attrIdx === -1) {
+      out += source.slice(i);
+      break;
+    }
+
+    out += source.slice(i, attrIdx);
+    let cursor = attrIdx + '#[cfg(test)]'.length;
+
+    // Skip whitespace and any stacked attributes like #[allow(...)]
+    while (cursor < len) {
+      while (cursor < len && /\s/.test(source[cursor])) cursor++;
+      if (source[cursor] === '#' && source[cursor + 1] === '[') {
+        let depth = 1;
+        cursor += 2;
+        while (cursor < len && depth > 0) {
+          if (source[cursor] === '[') depth++;
+          else if (source[cursor] === ']') depth--;
+          cursor++;
+        }
+        continue;
+      }
+      break;
+    }
+
+    // Advance to the end of the annotated item: either a `;` (e.g. `use ...;`)
+    // or a balanced `{ ... }` block (e.g. `fn ... { ... }`, `mod tests { ... }`).
+    let braceDepth = 0;
+    let sawBrace = false;
+    while (cursor < len) {
+      const ch = source[cursor];
+      if (ch === '"') {
+        cursor++;
+        while (cursor < len) {
+          if (source[cursor] === '\\') {
+            cursor += 2;
+          } else if (source[cursor] === '"') {
+            cursor++;
+            break;
+          } else {
+            cursor++;
+          }
+        }
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+        sawBrace = true;
+      } else if (ch === '}') {
+        braceDepth--;
+        if (sawBrace && braceDepth === 0) {
+          cursor++;
+          break;
+        }
+      } else if (ch === ';' && !sawBrace) {
+        cursor++;
+        break;
+      }
+      cursor++;
+    }
+
+    // Preserve newlines so reported line numbers stay accurate.
+    const removed = source.slice(attrIdx, cursor);
+    out += removed.replace(/[^\n]/g, ' ');
+    i = cursor;
+  }
+
+  return out;
 }
 
 /**

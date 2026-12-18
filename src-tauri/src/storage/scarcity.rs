@@ -198,6 +198,7 @@ pub fn spawn_scarcity_worker(
     engine_lock: Arc<RwLock<Option<IrohEngine>>>,
     bandwidth: Arc<BandwidthTracker>,
     app: AppHandle,
+    disk_size_cache: Arc<crate::storage::path_utils::DiskSizeCache>,
 ) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(SCARCITY_CHECK_INTERVAL_SECS));
@@ -397,8 +398,10 @@ pub fn spawn_scarcity_worker(
                     )
                     .await
                     {
+                        disk_size_cache.mark_dirty();
                         continue;
                     }
+                    disk_size_cache.mark_dirty();
 
                     // Emit toast event to frontend
                     let _ = app.emit(

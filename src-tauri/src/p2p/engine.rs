@@ -2,6 +2,7 @@
 // Manages the lifecycle of the embedded Iroh node.
 // The engine is started once at app launch and held for the app's lifetime.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,32 +25,42 @@ use crate::storage::db::Database;
 pub type NodeId = EndpointId;
 pub type NodeAddr = EndpointAddr;
 
+/// Maximum number of hashes accepted in a single `GetManyRequest` to bound SQLite work.
+const MAX_GET_MANY_HASHES: usize = 256;
+
 /// Verify that a single requested blob hash is present in the currently active network's
-/// `local_blobs` catalog and is not locally blocked in `blocked_blobs`.
+/// `local_blobs` catalog and is not actively quarantined, locally blocked, or tombstoned.
 /// Fails closed on any database error.
 fn is_hash_authorized_in_active_network(db: &Database, hash: &BlobHash) -> bool {
     let hash_hex = hash.to_hex().to_string().to_ascii_lowercase();
-    let in_catalog = matches!(
-        crate::storage::blob_tracker::get_blob(db, &hash_hex),
-        Ok(Some(_))
-    );
-    if !in_catalog {
-        return false;
-    }
     matches!(
-        crate::storage::blob_tracker::is_blob_blocked(db, &hash_hex),
-        Ok(false)
+        crate::storage::blob_tracker::is_blob_authorized_for_serving(db, &hash_hex),
+        Ok(true)
     )
 }
 
 /// Offload active-network blob authorization checks to the blocking pool so SQLite lock
 /// contention never stalls the Tokio async runtime under concurrent peer requests.
-async fn authorize_hashes(db: Arc<Database>, hashes: Vec<BlobHash>) -> Result<(), AbortReason> {
-    if hashes.is_empty() {
+/// Also verifies that `expected_alpn` still matches the active network's sync ALPN so
+/// keep-alive connections opened prior to a network switch cannot fetch blobs from the new swarm.
+async fn authorize_hashes(
+    db: Arc<Database>,
+    hashes: Vec<BlobHash>,
+    expected_alpn: Vec<u8>,
+) -> Result<(), AbortReason> {
+    if hashes.is_empty() || hashes.len() > MAX_GET_MANY_HASHES {
         return Err(AbortReason::Permission);
     }
+    let unique_hashes: Vec<BlobHash> = hashes
+        .into_iter()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let allowed = tokio::task::spawn_blocking(move || {
-        hashes
+        if get_sync_alpn(&db) != expected_alpn {
+            return false;
+        }
+        unique_hashes
             .iter()
             .all(|hash| is_hash_authorized_in_active_network(&db, hash))
     })
@@ -63,10 +74,13 @@ async fn authorize_hashes(db: Arc<Database>, hashes: Vec<BlobHash>) -> Result<()
 }
 
 /// Build a `BlobsProtocol` with an `EventSender` request interceptor bound to the active
-/// `Database` handle. Because `Database::switch_network` swaps the active SQLite connection
-/// atomically under its mutex, switching networks immediately revokes access to blobs from
-/// inactive swarms even though all swarms share one on-disk `FsStore`.
-fn build_authorized_blobs_protocol(store: &BlobStore, db: Arc<Database>) -> BlobsProtocol {
+/// `Database` handle and expected sync ALPN. Switching networks immediately revokes access
+/// to blobs from both inactive swarms and pre-switch keep-alive connections.
+fn build_authorized_blobs_protocol(
+    store: &BlobStore,
+    db: Arc<Database>,
+    expected_alpn: Vec<u8>,
+) -> BlobsProtocol {
     let mask = EventMask {
         connected: ConnectMode::None,
         get: RequestMode::Intercept,
@@ -81,6 +95,7 @@ fn build_authorized_blobs_protocol(store: &BlobStore, db: Arc<Database>) -> Blob
             match msg {
                 ProviderMessage::GetRequestReceived(msg) => {
                     let db = db.clone();
+                    let expected_alpn = expected_alpn.clone();
                     tokio::spawn(async move {
                         let decision = if !msg.inner.request.ranges.is_blob() {
                             // Reject HashSeq child-traversal requests: p2pstud serves raw blobs
@@ -92,11 +107,13 @@ fn build_authorized_blobs_protocol(store: &BlobStore, db: Arc<Database>) -> Blob
                             );
                             Err(AbortReason::Permission)
                         } else {
-                            let res = authorize_hashes(db, vec![msg.inner.request.hash]).await;
+                            let res =
+                                authorize_hashes(db, vec![msg.inner.request.hash], expected_alpn)
+                                    .await;
                             if res.is_err() {
                                 tracing::warn!(
                                     hash = %msg.inner.request.hash,
-                                    "Rejected unauthorized blob GetRequest (absent from active network catalog or blocked)"
+                                    "Rejected unauthorized blob GetRequest (absent from active network catalog, quarantined, blocked, or network switched)"
                                 );
                             }
                             res
@@ -106,14 +123,15 @@ fn build_authorized_blobs_protocol(store: &BlobStore, db: Arc<Database>) -> Blob
                 }
                 ProviderMessage::GetManyRequestReceived(msg) => {
                     let db = db.clone();
+                    let expected_alpn = expected_alpn.clone();
                     tokio::spawn(async move {
                         let hashes = msg.inner.request.hashes.clone();
                         let count = hashes.len();
-                        let decision = authorize_hashes(db, hashes).await;
+                        let decision = authorize_hashes(db, hashes, expected_alpn).await;
                         if decision.is_err() {
                             tracing::warn!(
                                 count,
-                                "Rejected unauthorized GetManyRequest (contains hash absent from active network catalog or blocked)"
+                                "Rejected unauthorized GetManyRequest (over cap, contains unauthorized/quarantined/blocked hash, or network switched)"
                             );
                         }
                         let _ = msg.tx.send(decision).await;
@@ -121,12 +139,14 @@ fn build_authorized_blobs_protocol(store: &BlobStore, db: Arc<Database>) -> Blob
                 }
                 ProviderMessage::ObserveRequestReceived(msg) => {
                     let db = db.clone();
+                    let expected_alpn = expected_alpn.clone();
                     tokio::spawn(async move {
-                        let decision = authorize_hashes(db, vec![msg.inner.request.hash]).await;
+                        let decision =
+                            authorize_hashes(db, vec![msg.inner.request.hash], expected_alpn).await;
                         if decision.is_err() {
                             tracing::warn!(
                                 hash = %msg.inner.request.hash,
-                                "Rejected unauthorized ObserveRequest (absent from active network catalog or blocked)"
+                                "Rejected unauthorized ObserveRequest (absent from active network catalog, quarantined, blocked, or network switched)"
                             );
                         }
                         let _ = msg.tx.send(decision).await;
@@ -165,6 +185,7 @@ pub struct GuardedBlobsProtocol {
     db: Arc<Database>,
     expected_alpn: Vec<u8>,
     battery_pause_override: Option<bool>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl GuardedBlobsProtocol {
@@ -174,11 +195,17 @@ impl GuardedBlobsProtocol {
             db,
             expected_alpn,
             battery_pause_override: None,
+            shutdown_rx: None,
         }
     }
 
     pub fn with_battery_pause_override(mut self, paused: bool) -> Self {
         self.battery_pause_override = Some(paused);
+        self
+    }
+
+    pub fn with_shutdown_rx(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
         self
     }
 }
@@ -214,7 +241,28 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 connection.close(3u32.into(), b"rate_limited");
                 return Ok(());
             }
-            this.inner.accept(connection).await
+            if let Some(mut shutdown_rx) = this.shutdown_rx {
+                if *shutdown_rx.borrow() {
+                    connection.close(4u32.into(), b"network_switched");
+                    return Ok(());
+                }
+                let conn_for_close = connection.clone();
+                tokio::select! {
+                    res = this.inner.accept(connection) => res,
+                    _ = async move {
+                        loop {
+                            if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    } => {
+                        conn_for_close.close(4u32.into(), b"network_switched");
+                        Ok(())
+                    }
+                }
+            } else {
+                this.inner.accept(connection).await
+            }
         }
     }
 }
@@ -228,26 +276,34 @@ pub struct IrohEngine {
     pub store: BlobStore,
     pub sync_alpn: Vec<u8>,
     pub secret_key: SecretKey,
+    router_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
     _router: Arc<Router>,
 }
 
 impl IrohEngine {
     /// Update the active sync ALPN and re-spawn the protocol router when switching swarm networks.
     pub fn update_network_alpn(&mut self, db: Arc<Database>) {
-        // SECURITY (AUDIT-27): Clear authenticated peer set from previous swarm so prior peers
-        // cannot access private-swarm blobs after switching networks.
+        // SECURITY (AUDIT-27): Immediately signal all open pre-switch `iroh_blobs` connections
+        // to close and clear the authenticated peer set from the previous swarm.
+        let _ = self.router_shutdown.send(true);
         crate::p2p::sync::clear_active_peers();
         let new_alpn = get_sync_alpn(&db);
         self.sync_alpn = new_alpn.clone();
-        // Re-bind the BlobsProtocol request interceptor to the provided active-network DB handle.
-        // Dropping the previous BlobsProtocol closes its EventSender channel so its old task exits.
-        let blobs = Arc::new(build_authorized_blobs_protocol(&self.store, db.clone()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.router_shutdown = Arc::new(shutdown_tx);
+        // Re-bind the BlobsProtocol request interceptor to the provided active-network DB handle and ALPN.
+        let blobs = Arc::new(build_authorized_blobs_protocol(
+            &self.store,
+            db.clone(),
+            new_alpn.clone(),
+        ));
         self.blobs = blobs.clone();
         let guarded_blobs = GuardedBlobsProtocol::new(
             (*blobs).clone(),
             db.clone(),
             new_alpn.clone(),
-        );
+        )
+        .with_shutdown_rx(shutdown_rx);
         let sync_handler = Arc::new(CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string()));
         let router = Router::builder(self.endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
@@ -360,12 +416,18 @@ impl IrohEngine {
         };
 
         let sync_alpn = get_sync_alpn(&db);
-        let blobs = Arc::new(build_authorized_blobs_protocol(&store, db.clone()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let blobs = Arc::new(build_authorized_blobs_protocol(
+            &store,
+            db.clone(),
+            sync_alpn.clone(),
+        ));
         let guarded_blobs = GuardedBlobsProtocol::new(
             (*blobs).clone(),
             db.clone(),
             sync_alpn.clone(),
-        );
+        )
+        .with_shutdown_rx(shutdown_rx);
         let sync_handler = Arc::new(CatalogSyncHandler::new(db.clone(), Some(store.clone()), node_id.to_string()));
         let router = Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
@@ -443,6 +505,7 @@ impl IrohEngine {
             store,
             sync_alpn,
             secret_key,
+            router_shutdown: Arc::new(shutdown_tx),
             _router: Arc::new(running_router),
         })
     }
@@ -457,9 +520,15 @@ impl IrohEngine {
     ) -> Self {
         let node_id = endpoint.id();
         let sync_alpn = get_sync_alpn(&db);
-        let blobs = Arc::new(build_authorized_blobs_protocol(&store, db.clone()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let blobs = Arc::new(build_authorized_blobs_protocol(
+            &store,
+            db.clone(),
+            sync_alpn.clone(),
+        ));
         let guarded_blobs = GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
-            .with_battery_pause_override(false);
+            .with_battery_pause_override(false)
+            .with_shutdown_rx(shutdown_rx);
         let sync_handler = Arc::new(CatalogSyncHandler::new(
             db,
             Some(store.clone()),
@@ -476,6 +545,7 @@ impl IrohEngine {
             store,
             sync_alpn,
             secret_key,
+            router_shutdown: Arc::new(shutdown_tx),
             _router: Arc::new(running_router),
         }
     }
@@ -502,9 +572,15 @@ impl IrohEngine {
             .bind()
             .await?;
         let sync_alpn = get_sync_alpn(&db);
-        let blobs = Arc::new(build_authorized_blobs_protocol(&store, db.clone()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let blobs = Arc::new(build_authorized_blobs_protocol(
+            &store,
+            db.clone(),
+            sync_alpn.clone(),
+        ));
         let guarded_blobs =
-            GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone());
+            GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
+                .with_shutdown_rx(shutdown_rx);
         let sync_handler = Arc::new(CatalogSyncHandler::new(
             db,
             Some(store.clone()),
@@ -521,6 +597,7 @@ impl IrohEngine {
             store,
             sync_alpn,
             secret_key,
+            router_shutdown: Arc::new(shutdown_tx),
             _router: Arc::new(running_router),
         })
     }
