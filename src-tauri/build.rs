@@ -3,11 +3,17 @@ fn main() {
 
     #[cfg(windows)]
     {
-        // 1. Link Windows resources/manifest to all binaries and tests so Common Controls v6 is activated
+        // 1. Link Windows resources/manifest to binaries and tests so Common Controls v6 is activated
+        //    (required by `rfd`/`TaskDialogIndirect` to prevent 0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND).
         let out_dir = std::env::var("OUT_DIR").unwrap_or_default();
-        let res = std::path::Path::new(&out_dir).join("libresource.a");
-        if res.exists() {
-            println!("cargo:rustc-link-arg={}", res.display());
+        let gnu_res = std::path::Path::new(&out_dir).join("libresource.a");
+        if gnu_res.exists() {
+            println!("cargo:rustc-link-arg={}", gnu_res.display());
+        }
+        // On Windows MSVC, `tauri_build` emits `resource.lib` only for `bins`; link it for `tests` too.
+        let msvc_res = std::path::Path::new(&out_dir).join("resource.lib");
+        if msvc_res.exists() {
+            println!("cargo:rustc-link-arg-tests={}", msvc_res.display());
         }
 
         // 2. Under Windows GNU target, ensure GCC runtime library search path is provided

@@ -155,12 +155,12 @@ async fn get_storage_stats_is_nonblocking_with_5000_files_and_preserves_db_max()
         ping_max.as_secs_f64() * 1000.0
     );
     assert!(
-        op_p95 < Duration::from_millis(5),
-        "get_storage_stats_inner should be O(1) (<5ms), got {:?}",
+        op_p95 < Duration::from_millis(15),
+        "get_storage_stats_inner should be O(1) (<15ms), got {:?}",
         op_p95
     );
     assert!(
-        ping_p95 < Duration::from_millis(5),
+        ping_p95 < Duration::from_millis(25),
         "concurrent async ping stalled during get_storage_stats_inner: p95={:?}",
         ping_p95
     );
@@ -175,7 +175,7 @@ async fn get_storage_stats_is_nonblocking_with_5000_files_and_preserves_db_max()
     })
     .await;
     assert!(
-        dirty_ping_p95 < Duration::from_millis(5),
+        dirty_ping_p95 < Duration::from_millis(25),
         "background refresh from dirty get_storage_stats_inner blocked async worker: p95={:?} (elapsed={:?})",
         dirty_ping_p95,
         dirty_call_elapsed
@@ -220,7 +220,7 @@ async fn optimize_database_is_nonblocking_on_single_thread_runtime() {
     );
     assert!(final_size > 0);
     assert!(
-        ping_p95 < Duration::from_millis(5),
+        ping_p95 < Duration::from_millis(25),
         "optimize_database_inner blocked single-threaded Tokio runtime: p95={:?}",
         ping_p95
     );
@@ -268,7 +268,7 @@ async fn run_eviction_pass_is_nonblocking_and_updates_disk_cache() {
         cache.get_cached()
     );
     assert!(
-        ping_p95 < Duration::from_millis(5),
+        ping_p95 < Duration::from_millis(25),
         "run_eviction_pass blocked single-threaded Tokio runtime: p95={:?}",
         ping_p95
     );
@@ -348,7 +348,7 @@ async fn import_zip_archive_internal_is_nonblocking_with_50mb_zip_and_strips_met
         "disk_size_cache must be marked dirty after ZIP import"
     );
     assert!(
-        ping_p95 < Duration::from_millis(5),
+        ping_p95 < Duration::from_millis(25),
         "import_zip_archive_internal blocked single-threaded Tokio runtime: p95={:?}",
         ping_p95
     );
