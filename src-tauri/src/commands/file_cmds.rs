@@ -1471,7 +1471,7 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
                 if std::str::from_utf8(entry.name_raw()).is_err() {
                     return true;
                 }
-                let Ok(raw_name) = entry.name().map(str::to_string) else {
+                let Ok(raw_name) = entry.name().map(|n| n.into_owned()) else {
                     return true;
                 };
                 if is_disallowed_doc_archive_entry(&raw_name) {
