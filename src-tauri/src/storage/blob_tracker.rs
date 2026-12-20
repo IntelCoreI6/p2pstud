@@ -1801,20 +1801,18 @@ pub fn touch_blob(db: &Database, hash: &str) -> Result<()> {
 }
 
 /// Rename or move a blob to a new workspace path.
-/// Enforces path collision protection so remote `FileMoved` cannot squat an occupied path.
+/// Enforces path collision protection so remote `FileMoved` and local moves cannot squat an occupied path.
 pub fn rename_blob(db: &Database, hash: &str, new_name: &str) -> Result<()> {
     let conn = db.lock();
     let existing_hash: Option<String> = conn
         .query_row(
-            "SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1",
-            params![new_name],
+            "SELECT hash FROM local_blobs WHERE name = ?1 AND hash != ?2 LIMIT 1",
+            params![new_name, hash],
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(existing) = existing_hash {
-        if existing != hash {
-            anyhow::bail!("Path already occupied by a different file.");
-        }
+    if existing_hash.is_some() {
+        anyhow::bail!("Path already occupied by a different file.");
     }
     conn.execute(
         "UPDATE local_blobs SET name = ?1 WHERE hash = ?2",
@@ -4643,5 +4641,39 @@ mod tests {
             "sender-a",
             now + SENDER_CATALOG_WINDOW_SECS
         ));
+    }
+
+    #[test]
+    fn rename_blob_allows_self_rename_and_rejects_collisions() {
+        let (_dir, db) = make_db();
+        let peer_a = iroh::SecretKey::generate().public().to_string();
+        let peer_b = iroh::SecretKey::generate().public().to_string();
+
+        let h_victim = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_attacker = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        upsert_blob(&db, h_victim, Some("CS101/Lecture1.pdf"), 100, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_attacker, Some("temp.pdf"), 100, false, Some(&peer_b)).unwrap();
+
+        // No-op self-rename to own current path succeeds
+        rename_blob(&db, h_victim, "CS101/Lecture1.pdf").unwrap();
+        assert_eq!(
+            get_blob(&db, h_victim).unwrap().unwrap().name.as_deref(),
+            Some("CS101/Lecture1.pdf")
+        );
+
+        // Moving a different blob onto an occupied path must fail
+        assert!(rename_blob(&db, h_attacker, "CS101/Lecture1.pdf").is_err());
+        assert_eq!(
+            get_blob(&db, h_attacker).unwrap().unwrap().name.as_deref(),
+            Some("temp.pdf")
+        );
+
+        // Moving onto an unoccupied path succeeds
+        rename_blob(&db, h_attacker, "CS101/Lecture2.pdf").unwrap();
+        assert_eq!(
+            get_blob(&db, h_attacker).unwrap().unwrap().name.as_deref(),
+            Some("CS101/Lecture2.pdf")
+        );
     }
 }

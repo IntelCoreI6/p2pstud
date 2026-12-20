@@ -416,6 +416,57 @@ pub fn resolve_path_conflict(original_path: &str, short_id: &str) -> String {
     }
 }
 
+/// Resolve an unoccupied virtual path for an incoming `SyncMessage::FileMoved` (AUDIT-05).
+///
+/// Allows moves to unoccupied paths and no-op self-renames (`existing_hash == hash`).
+/// When another blob occupies `clean_path`, tries `resolve_path_conflict` with the sender's
+/// short ID and bounded deterministic disambiguators so a peer cannot force a second collision.
+fn resolve_available_move_path(
+    db: &Database,
+    hash: &str,
+    clean_path: &str,
+    sender_peer_id: Option<&str>,
+) -> Option<String> {
+    use rusqlite::OptionalExtension;
+
+    let conn = db.lock();
+    let is_occupied_by_other = |candidate: &str| -> std::result::Result<bool, rusqlite::Error> {
+        conn.query_row(
+            "SELECT hash FROM local_blobs WHERE name = ?1 AND hash != ?2 LIMIT 1",
+            rusqlite::params![candidate, hash],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|opt| opt.is_some())
+    };
+
+    if !is_occupied_by_other(clean_path).unwrap_or(true) {
+        return Some(clean_path.to_string());
+    }
+
+    let sender_short: String = sender_peer_id
+        .map(|s| s.chars().take(8).collect())
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or_else(|| "peer".to_string());
+
+    for attempt in 1u32..=16 {
+        let suffix = if attempt == 1 {
+            sender_short.clone()
+        } else {
+            format!("{sender_short}-{attempt}")
+        };
+        let raw_candidate = resolve_path_conflict(clean_path, &suffix);
+        let Ok(candidate) = crate::storage::path_utils::sanitize_virtual_path(&raw_candidate) else {
+            continue;
+        };
+        if !is_occupied_by_other(&candidate).unwrap_or(true) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
 /// Return the canonical network/swarm domain string derived from the active sync ALPN (AUDIT-18).
 pub fn get_network_domain(db: &Database) -> String {
     String::from_utf8_lossy(&get_sync_alpn(db)).into_owned()
@@ -773,7 +824,35 @@ impl CatalogSyncHandler {
                         .unwrap_or(false);
                     if is_owner {
                         if let Ok(clean_path) = crate::storage::path_utils::sanitize_virtual_path(&new_name) {
-                            let _ = rename_blob(&self.db, &hash, &clean_path);
+                            if let Some(target_path) =
+                                resolve_available_move_path(&self.db, &hash, &clean_path, sender_peer_id)
+                            {
+                                if target_path != clean_path {
+                                    tracing::warn!(
+                                        hash = %hash,
+                                        requested_path = %clean_path,
+                                        resolved_path = %target_path,
+                                        sender = ?sender_peer_id,
+                                        "Resolved path collision for incoming FileMoved"
+                                    );
+                                }
+                                if let Err(err) = rename_blob(&self.db, &hash, &target_path) {
+                                    tracing::warn!(
+                                        hash = %hash,
+                                        target_path = %target_path,
+                                        sender = ?sender_peer_id,
+                                        error = %err,
+                                        "Rejected colliding FileMoved"
+                                    );
+                                }
+                            } else {
+                                tracing::warn!(
+                                    hash = %hash,
+                                    requested_path = %clean_path,
+                                    sender = ?sender_peer_id,
+                                    "Rejected FileMoved: destination path and conflict-resolved candidates are all occupied"
+                                );
+                            }
                         } else {
                             tracing::warn!(hash = %hash, new_name = %new_name, "Rejected FileMoved with invalid path");
                         }
@@ -4133,5 +4212,185 @@ mod tests {
         assert!(crate::storage::blob_tracker::get_keep_votes(&db, phantom_hash).unwrap().is_empty());
         assert_eq!(crate::storage::blob_tracker::get_file_ratings(&db, phantom_hash).unwrap(), (0, 0, 0));
         assert_eq!(crate::storage::blob_tracker::get_quarantine_report_count(&db, phantom_hash).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn file_moved_collision_preserves_victim_and_resolves_attacker_path() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let peer_a = SecretKey::generate().public().to_string();
+        let peer_b = SecretKey::generate().public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let h_victim = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h_attacker = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            h_victim,
+            Some("CS101/Lecture1.pdf"),
+            1024,
+            false,
+            Some(&peer_a),
+        )
+        .unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            h_attacker,
+            Some("temp.pdf"),
+            512,
+            false,
+            Some(&peer_b),
+        )
+        .unwrap();
+
+        // Peer B tries to move H_attacker onto Peer A's occupied path CS101/Lecture1.pdf
+        handler
+            .handle_message(
+                SyncMessage::FileMoved {
+                    hash: h_attacker.to_string(),
+                    new_name: "CS101/Lecture1.pdf".to_string(),
+                },
+                Some(&peer_b),
+            )
+            .await
+            .unwrap();
+
+        let victim_name = get_blob(&db, h_victim).unwrap().unwrap().name;
+        let attacker_name = get_blob(&db, h_attacker).unwrap().unwrap().name;
+
+        assert_eq!(victim_name.as_deref(), Some("CS101/Lecture1.pdf"));
+        assert_ne!(attacker_name.as_deref(), Some("CS101/Lecture1.pdf"));
+        let peer_b_short: String = peer_b.chars().take(8).collect();
+        assert_eq!(
+            attacker_name.as_deref(),
+            Some(resolve_path_conflict("CS101/Lecture1.pdf", &peer_b_short).as_str())
+        );
+
+        // Self-rename of H_victim to its own current path must succeed without adding a suffix
+        handler
+            .handle_message(
+                SyncMessage::FileMoved {
+                    hash: h_victim.to_string(),
+                    new_name: "CS101/Lecture1.pdf".to_string(),
+                },
+                Some(&peer_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get_blob(&db, h_victim).unwrap().unwrap().name.as_deref(),
+            Some("CS101/Lecture1.pdf")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_moved_secondary_collision_disambiguates_and_never_duplicates() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let peer_a = SecretKey::generate().public().to_string();
+        let peer_b = SecretKey::generate().public().to_string();
+        let peer_c = SecretKey::generate().public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let h_victim = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h_third = "2222222222222222222222222222222222222222222222222222222222222222";
+        let h_attacker = "3333333333333333333333333333333333333333333333333333333333333333";
+
+        let peer_b_short: String = peer_b.chars().take(8).collect();
+        let first_conflict = resolve_path_conflict("CS101/Lecture1.pdf", &peer_b_short);
+
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            h_victim,
+            Some("CS101/Lecture1.pdf"),
+            1024,
+            false,
+            Some(&peer_a),
+        )
+        .unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            h_third,
+            Some(&first_conflict),
+            768,
+            false,
+            Some(&peer_c),
+        )
+        .unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            h_attacker,
+            Some("temp.pdf"),
+            512,
+            false,
+            Some(&peer_b),
+        )
+        .unwrap();
+
+        handler
+            .handle_message(
+                SyncMessage::FileMoved {
+                    hash: h_attacker.to_string(),
+                    new_name: "CS101/Lecture1.pdf".to_string(),
+                },
+                Some(&peer_b),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            get_blob(&db, h_victim).unwrap().unwrap().name.as_deref(),
+            Some("CS101/Lecture1.pdf")
+        );
+        assert_eq!(
+            get_blob(&db, h_third).unwrap().unwrap().name.as_deref(),
+            Some(first_conflict.as_str())
+        );
+        let expected_second = resolve_path_conflict("CS101/Lecture1.pdf", &format!("{peer_b_short}-2"));
+        assert_eq!(
+            get_blob(&db, h_attacker).unwrap().unwrap().name.as_deref(),
+            Some(expected_second.as_str())
+        );
+
+        // Occupy all remaining disambiguated slots (3..=16) and verify another attacker move is rejected
+        for attempt in 3u32..=16 {
+            let blocker_hash = format!("{attempt:064x}");
+            let blocker_path = resolve_path_conflict("CS101/Lecture1.pdf", &format!("{peer_b_short}-{attempt}"));
+            crate::storage::blob_tracker::upsert_blob(
+                &db,
+                &blocker_hash,
+                Some(&blocker_path),
+                128,
+                false,
+                Some(&peer_c),
+            )
+            .unwrap();
+        }
+        let h_exhausted = "4444444444444444444444444444444444444444444444444444444444444444";
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            h_exhausted,
+            Some("original.pdf"),
+            128,
+            false,
+            Some(&peer_b),
+        )
+        .unwrap();
+        handler
+            .handle_message(
+                SyncMessage::FileMoved {
+                    hash: h_exhausted.to_string(),
+                    new_name: "CS101/Lecture1.pdf".to_string(),
+                },
+                Some(&peer_b),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get_blob(&db, h_exhausted).unwrap().unwrap().name.as_deref(),
+            Some("original.pdf"),
+            "Move must be rejected without creating duplicates when all conflict-resolved candidates are occupied"
+        );
     }
 }
