@@ -9,20 +9,28 @@
 // Run as:   anchor --data-dir /var/lib/p2pstud --workspace-id <ID>
 // No-relay: anchor --data-dir /var/lib/p2pstud --workspace-id <ID> --no-relay
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 // rate limiting uses native token-bucket implementation
 use iroh::endpoint::presets;
-use iroh::{Endpoint, RelayMode, SecretKey};
-use iroh_blobs::BlobsProtocol;
+use iroh::protocol::ProtocolHandler;
+use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
+use iroh_blobs::provider::events::{
+    AbortReason, ConnectMode, EventMask, EventSender, ObserveMode, ProviderMessage, RequestMode,
+    ThrottleMode,
+};
 use iroh_blobs::store::fs::FsStore as BlobStore;
+use iroh_blobs::BlobsProtocol;
 // done
 use tokio::signal;
+use tokio::sync::Semaphore;
 use tracing_subscriber::EnvFilter;
 
 // Reuse shared identity logic from the library crate.
@@ -154,10 +162,25 @@ async fn main() -> Result<()> {
 
     tracing::info!(addr = ?endpoint.addr(), "Endpoint bound");
 
-    // Attach blobs protocol.
-    let blobs = BlobsProtocol::new(&store, None);
+    if args.cert_dir != std::path::Path::new("/etc/letsencrypt/live/relay.yourcampus.org") {
+        tracing::warn!(
+            cert_dir = %args.cert_dir.display(),
+            "`--cert-dir` is not loaded directly by the embedded relay; terminate TLS via reverse proxy (Caddy/nginx) or use `--no-relay`"
+        );
+    }
+    if let Some(ref ws) = args.workspace_id {
+        tracing::warn!(
+            workspace_id = %ws,
+            "`--workspace-id` is currently logged as operator metadata only and does not enforce private-swarm authentication on `iroh_blobs::ALPN`"
+        );
+    }
+
+    // Attach hardened blobs protocol (Push disabled, HashSeq rejected, GetMany capped,
+    // per-peer rate limit + bounded concurrent connections — TRACK-6).
+    let blobs = build_hardened_anchor_blobs_protocol(&store);
+    let guarded_blobs = AnchorBlobsGuard::new(blobs);
     let router = iroh::protocol::Router::builder(endpoint)
-        .accept(iroh_blobs::ALPN, blobs.clone());
+        .accept(iroh_blobs::ALPN, guarded_blobs);
     let running_router = router.spawn();
 
     // Build rate limiter shared state (staged for future per-stream iroh-blobs hooks;
@@ -196,6 +219,160 @@ async fn main() -> Result<()> {
         let _ = relay.shutdown().await;
     }
     Ok(())
+}
+
+/// Maximum number of hashes accepted in a single `GetManyRequest` on the anchor node.
+const MAX_ANCHOR_GET_MANY_HASHES: usize = 256;
+
+/// Maximum concurrent incoming `iroh_blobs` connections accepted by the anchor node.
+const MAX_ANCHOR_CONCURRENT_CONNS: usize = 256;
+
+/// Build a `BlobsProtocol` for the anchor node with `Push` disabled, non-blob `HashSeq`
+/// traversal rejected, and `GetMany` batch size capped (TRACK-6).
+fn build_hardened_anchor_blobs_protocol(store: &BlobStore) -> BlobsProtocol {
+    let mask = EventMask {
+        connected: ConnectMode::None,
+        get: RequestMode::Intercept,
+        get_many: RequestMode::Intercept,
+        push: RequestMode::Disabled,
+        observe: ObserveMode::None,
+        throttle: ThrottleMode::None,
+    };
+    let (events, mut rx) = EventSender::channel(128, mask);
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                ProviderMessage::GetRequestReceived(msg) => {
+                    let decision = if msg.inner.request.ranges.is_blob() {
+                        Ok(())
+                    } else {
+                        tracing::warn!(
+                            hash = %msg.inner.request.hash,
+                            "Anchor rejected non-blob (HashSeq) GetRequest"
+                        );
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(decision).await;
+                }
+                ProviderMessage::GetManyRequestReceived(msg) => {
+                    let count = msg.inner.request.hashes.len();
+                    let decision = if count > 0 && count <= MAX_ANCHOR_GET_MANY_HASHES {
+                        Ok(())
+                    } else {
+                        tracing::warn!(
+                            count,
+                            "Anchor rejected GetManyRequest outside allowed hash bounds"
+                        );
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(decision).await;
+                }
+                ProviderMessage::PushRequestReceived(msg) => {
+                    let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                }
+                ProviderMessage::ObserveRequestReceived(msg) => {
+                    let _ = msg.tx.send(Ok(())).await;
+                }
+                ProviderMessage::ClientConnected(msg) => {
+                    let _ = msg.tx.send(Ok(())).await;
+                }
+                ProviderMessage::Throttle(msg) => {
+                    let _ = msg.tx.send(Ok(())).await;
+                }
+                ProviderMessage::ClientConnectedNotify(_)
+                | ProviderMessage::ConnectionClosed(_)
+                | ProviderMessage::GetRequestReceivedNotify(_)
+                | ProviderMessage::GetManyRequestReceivedNotify(_)
+                | ProviderMessage::PushRequestReceivedNotify(_)
+                | ProviderMessage::ObserveRequestReceivedNotify(_) => {}
+            }
+        }
+    });
+    BlobsProtocol::new(store, Some(events))
+}
+
+/// Bounded per-peer connection rate limiter for the anchor node (LRU-capped at 4096 peers).
+#[derive(Debug)]
+struct AnchorPeerRateLimiter {
+    entries: Mutex<HashMap<EndpointId, (u32, Instant)>>,
+    max_per_window: u32,
+    window: Duration,
+}
+
+impl AnchorPeerRateLimiter {
+    fn new(max_per_window: u32, window: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_per_window,
+            window,
+        }
+    }
+
+    fn allow(&self, peer_id: EndpointId) -> bool {
+        const MAX_TRACKED_PEERS: usize = 4096;
+        let Ok(mut lock) = self.entries.lock() else {
+            return false; // fail closed on poisoned mutex
+        };
+        let now = Instant::now();
+        if lock.len() >= 1024 {
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
+        }
+        if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_PEERS {
+            // Do not evict actively tracked rate-limited peers under a Sybil flood.
+            return false;
+        }
+        let entry = lock.entry(peer_id).or_insert((0, now));
+        if now.duration_since(entry.1) > self.window {
+            *entry = (1, now);
+            true
+        } else if entry.0 < self.max_per_window {
+            entry.0 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Connection-bounded, rate-limited wrapper around `BlobsProtocol` for the anchor VPS binary.
+#[derive(Debug, Clone)]
+struct AnchorBlobsGuard {
+    inner: BlobsProtocol,
+    conn_semaphore: Arc<Semaphore>,
+    rate_limiter: Arc<AnchorPeerRateLimiter>,
+}
+
+impl AnchorBlobsGuard {
+    fn new(inner: BlobsProtocol) -> Self {
+        Self {
+            inner,
+            conn_semaphore: Arc::new(Semaphore::new(MAX_ANCHOR_CONCURRENT_CONNS)),
+            rate_limiter: Arc::new(AnchorPeerRateLimiter::new(40, Duration::from_secs(10))),
+        }
+    }
+}
+
+impl ProtocolHandler for AnchorBlobsGuard {
+    fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+        let this = self.clone();
+        async move {
+            let remote_id = connection.remote_id();
+            if !this.rate_limiter.allow(remote_id) {
+                tracing::warn!(remote = %remote_id, "Anchor rate-limited incoming blob connection");
+                connection.close(3u32.into(), b"rate_limited");
+                return Ok(());
+            }
+            let Ok(_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
+                tracing::warn!(remote = %remote_id, "Anchor concurrent connection limit reached");
+                connection.close(5u32.into(), b"server_busy");
+                return Ok(());
+            };
+            this.inner.accept(connection).await
+        }
+    }
 }
 
 /// Start the embedded iroh-net relay server.
@@ -488,5 +665,35 @@ mod tests {
             chunk_start.elapsed() >= Duration::from_millis(180),
             "expected chunked refill delay for excess 25 KB at 100 KB/s"
         );
+    }
+
+    #[test]
+    fn track6_anchor_peer_rate_limiter_enforces_burst_and_isolates_peers() {
+        let limiter = AnchorPeerRateLimiter::new(40, Duration::from_secs(10));
+        let peer_a = SecretKey::generate().public();
+        let peer_b = SecretKey::generate().public();
+
+        for i in 0..40 {
+            assert!(limiter.allow(peer_a), "connection {i} should be allowed");
+        }
+        assert!(!limiter.allow(peer_a), "41st connection from peer_a must be rate-limited");
+        assert!(limiter.allow(peer_b), "independent peer_b must not be affected");
+    }
+
+    #[test]
+    fn todo_anchor_rate_limiter_does_not_evict_active_entries_at_cap() {
+        let limiter = AnchorPeerRateLimiter::new(1, Duration::from_secs(60));
+        let first = SecretKey::generate().public();
+        assert!(limiter.allow(first));
+        assert!(!limiter.allow(first));
+
+        for _ in 1..4096 {
+            let p = SecretKey::generate().public();
+            assert!(limiter.allow(p));
+        }
+        // 4097th peer must be rejected rather than evicting `first`.
+        let overflow = SecretKey::generate().public();
+        assert!(!limiter.allow(overflow));
+        assert!(!limiter.allow(first));
     }
 }
