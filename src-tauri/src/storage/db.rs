@@ -466,6 +466,26 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
         }
     }
 
+    // 8. deleted_blobs.owner_node_id
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT owner_node_id FROM deleted_blobs WHERE owner_node_id IS NOT NULL AND owner_node_id != ''",
+    ) {
+        if let Ok(owners) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            let list: Vec<String> = owners.filter_map(|r| r.ok()).collect();
+            for owner in list {
+                if let Ok(id) = owner.trim().parse::<iroh::EndpointId>() {
+                    let canon = id.to_string();
+                    if canon != owner {
+                        let _ = conn.execute(
+                            "UPDATE deleted_blobs SET owner_node_id = ?1 WHERE owner_node_id = ?2",
+                            rusqlite::params![canon, owner],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2000,6 +2020,20 @@ mod tests {
         )
         .unwrap();
 
+        // 8. deleted_blobs.owner_node_id (legacy base32 and whitespace-padded non-canonical rows)
+        conn.execute(
+            "INSERT INTO deleted_blobs (hash, owner_node_id, deleted_at, signature)
+             VALUES ('h_del_1', ?1, 1000, 'sig_del_1')",
+            params![&non_canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO deleted_blobs (hash, owner_node_id, deleted_at, signature)
+             VALUES ('h_del_2', ?1, 1001, 'sig_del_2')",
+            params![format!("  {non_canon_b}  ")],
+        )
+        .unwrap();
+
         // Run canonicalization
         canonicalize_node_ids_in_conn(&conn).unwrap();
 
@@ -2088,6 +2122,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bootstrap, canon_a);
+
+        // Verify 8: deleted_blobs.owner_node_id
+        let del_owner_1: String = conn
+            .query_row(
+                "SELECT owner_node_id FROM deleted_blobs WHERE hash = 'h_del_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(del_owner_1, canon_a);
+        let del_owner_2: String = conn
+            .query_row(
+                "SELECT owner_node_id FROM deleted_blobs WHERE hash = 'h_del_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(del_owner_2, canon_b);
     }
 
     #[test]
