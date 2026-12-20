@@ -219,7 +219,13 @@ where
 
     if create_parent_folders {
         if let Some((parent, _)) = clean_name.rsplit_once('/') {
-            let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, parent);
+            let _ = crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                &state.db,
+                parent,
+                Some(&owner_node_id),
+                None,
+                None,
+            );
         }
     }
 
@@ -2180,8 +2186,15 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
         let (entry_name, sanitized_path, file_bytes) = match outcome {
             ZipEntryExtractOutcome::Directory(Some(clean)) => {
                 let db = state.db.clone();
+                let owner_for_dir = owner_node_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    crate::storage::blob_tracker::create_virtual_folder(&db, &clean)
+                    crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                        &db,
+                        &clean,
+                        Some(&owner_for_dir),
+                        None,
+                        None,
+                    )
                 })
                 .await;
                 continue;
@@ -2237,7 +2250,13 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
         let db_res = tokio::task::spawn_blocking(move || {
             // Auto-create parent folders in SQLite
             if let Some((parent, _)) = path_for_db.rsplit_once('/') {
-                let _ = crate::storage::blob_tracker::create_virtual_folder(&db_for_entry, parent);
+                let _ = crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                    &db_for_entry,
+                    parent,
+                    Some(&owner_for_db),
+                    None,
+                    None,
+                );
             }
             let _ =
                 crate::storage::blob_tracker::remove_deletion_tombstone(&db_for_entry, &hash_for_db);
@@ -2557,13 +2576,18 @@ pub async fn batch_move_files(
 ) -> Result<Vec<String>, String> {
     let mut moved = Vec::new();
     let clean_target = target_folder.trim().trim_matches('/');
+    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     // Auto-create target folder if non-empty
     if !clean_target.is_empty() {
-        let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, clean_target);
+        let _ = crate::storage::blob_tracker::create_virtual_folder_with_limits(
+            &state.db,
+            clean_target,
+            Some(&my_node_id),
+            None,
+            None,
+        );
     }
-
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     for hash in hashes {
         if let Ok(Some(blob)) = get_blob(&state.db, &hash) {
@@ -2695,10 +2719,17 @@ pub async fn create_folder(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let path = folder_path.or(virtual_path).ok_or("Missing folder path parameter")?;
-    crate::storage::blob_tracker::create_virtual_folder(&state.db, &path)
-        .map_err(|e| sanitize_ipc_error("Create folder", e))?;
+    let (our_node_id, engine_opt, _) = resolve_identity_context(&state).await?;
+    crate::storage::blob_tracker::create_virtual_folder_with_limits(
+        &state.db,
+        &path,
+        Some(&our_node_id),
+        None,
+        None,
+    )
+    .map_err(|e| sanitize_ipc_error("Create folder", e))?;
 
-    if let Some(engine) = state.snapshot_engine().await {
+    if let Some(engine) = engine_opt {
         broadcast_catalog_event(
             &engine.endpoint,
             &engine.sync_alpn,
