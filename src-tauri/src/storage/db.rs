@@ -273,6 +273,283 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_local_blobs_written_at
         ON local_blobs(written_at);
     "#,
+    // Migration 0024 — Normalize any pre-existing uppercase blob hashes to canonical lowercase
+    // while deduplicating primary-key collisions and retaining stricter blocked/quarantined state.
+    r#"
+    BEGIN IMMEDIATE;
+
+    -- 1. local_blobs: merge case-variant rows into canonical lowercase, retaining stricter
+    -- quarantine state, pinned protection, and local presence.
+    CREATE TEMP TABLE _mig24_local_blobs AS
+    SELECT
+        LOWER(hash) AS hash,
+        COALESCE(
+            MAX(CASE WHEN hash = LOWER(hash) THEN size_bytes END),
+            MAX(size_bytes)
+        ) AS size_bytes,
+        MAX(last_accessed_at) AS last_accessed_at,
+        MAX(is_pinned) AS is_pinned,
+        COALESCE(
+            MAX(CASE WHEN hash = LOWER(hash) THEN name END),
+            MAX(name)
+        ) AS name,
+        COALESCE(
+            MAX(CASE WHEN hash = LOWER(hash) THEN owner_node_id END),
+            MAX(owner_node_id)
+        ) AS owner_node_id,
+        MIN(deletion_scheduled_at) AS deletion_scheduled_at,
+        MAX(written_at) AS written_at,
+        MAX(is_quarantined) AS is_quarantined,
+        CASE
+            WHEN MAX(CASE WHEN is_quarantined = 1 AND quarantine_expires_at IS NULL THEN 1 ELSE 0 END) = 1 THEN NULL
+            ELSE MAX(CASE WHEN is_quarantined = 1 THEN quarantine_expires_at END)
+        END AS quarantine_expires_at,
+        MIN(catalog_first_seen_at) AS catalog_first_seen_at,
+        MAX(last_any_seed_seen_at) AS last_any_seed_seen_at
+    FROM local_blobs
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM local_blobs WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash);
+
+    DELETE FROM local_blobs
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_local_blobs);
+
+    INSERT INTO local_blobs(
+        hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id,
+        deletion_scheduled_at, written_at, is_quarantined, quarantine_expires_at,
+        catalog_first_seen_at, last_any_seed_seen_at
+    )
+    SELECT
+        hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id,
+        deletion_scheduled_at, written_at, is_quarantined, quarantine_expires_at,
+        catalog_first_seen_at, last_any_seed_seen_at
+    FROM _mig24_local_blobs;
+
+    DROP TABLE _mig24_local_blobs;
+
+    -- 2. blocked_blobs: deduplicate case variants, preserving the blocked entry and latest timestamp.
+    CREATE TEMP TABLE _mig24_blocked_blobs AS
+    SELECT
+        LOWER(hash) AS hash,
+        MAX(blocked_at) AS blocked_at,
+        COALESCE(
+            MAX(CASE WHEN hash = LOWER(hash) THEN reason END),
+            MAX(reason)
+        ) AS reason
+    FROM blocked_blobs
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM blocked_blobs WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash);
+
+    DELETE FROM blocked_blobs
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_blocked_blobs);
+
+    INSERT INTO blocked_blobs(hash, blocked_at, reason)
+    SELECT hash, blocked_at, reason FROM _mig24_blocked_blobs;
+
+    DROP TABLE _mig24_blocked_blobs;
+
+    -- 3. deleted_blobs: deduplicate case variants, keeping the newest atomic tombstone tuple.
+    CREATE TEMP TABLE _mig24_deleted_blobs AS
+    SELECT hash, owner_node_id, deleted_at, signature
+    FROM (
+        SELECT
+            LOWER(hash) AS hash,
+            owner_node_id,
+            deleted_at,
+            signature,
+            ROW_NUMBER() OVER (
+                PARTITION BY LOWER(hash)
+                ORDER BY deleted_at DESC, CASE WHEN hash = LOWER(hash) THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM deleted_blobs
+        WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM deleted_blobs WHERE hash != LOWER(hash))
+    )
+    WHERE rn = 1;
+
+    DELETE FROM deleted_blobs
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_deleted_blobs);
+
+    INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
+    SELECT hash, owner_node_id, deleted_at, signature FROM _mig24_deleted_blobs;
+
+    DROP TABLE _mig24_deleted_blobs;
+
+    -- 4. quarantine_reports: deduplicate per (LOWER(hash), reporter_node_id).
+    CREATE TEMP TABLE _mig24_quarantine_reports AS
+    SELECT
+        LOWER(hash) AS hash,
+        reporter_node_id,
+        MAX(reported_at) AS reported_at,
+        COALESCE(
+            MAX(CASE WHEN hash = LOWER(hash) THEN reason END),
+            MAX(reason)
+        ) AS reason
+    FROM quarantine_reports
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM quarantine_reports WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash), reporter_node_id;
+
+    DELETE FROM quarantine_reports
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_quarantine_reports);
+
+    INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+    SELECT hash, reporter_node_id, reported_at, reason FROM _mig24_quarantine_reports;
+
+    DROP TABLE _mig24_quarantine_reports;
+
+    -- 5. file_delete_votes: deduplicate per (LOWER(hash), voter_node_id).
+    CREATE TEMP TABLE _mig24_file_delete_votes AS
+    SELECT
+        LOWER(hash) AS hash,
+        voter_node_id,
+        MAX(voted_at) AS voted_at
+    FROM file_delete_votes
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM file_delete_votes WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash), voter_node_id;
+
+    DELETE FROM file_delete_votes
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_delete_votes);
+
+    INSERT INTO file_delete_votes(hash, voter_node_id, voted_at)
+    SELECT hash, voter_node_id, voted_at FROM _mig24_file_delete_votes;
+
+    DROP TABLE _mig24_file_delete_votes;
+
+    -- 6. file_keep_votes: deduplicate per (LOWER(hash), voter_node_id).
+    CREATE TEMP TABLE _mig24_file_keep_votes AS
+    SELECT
+        LOWER(hash) AS hash,
+        voter_node_id,
+        MAX(voted_at) AS voted_at
+    FROM file_keep_votes
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM file_keep_votes WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash), voter_node_id;
+
+    DELETE FROM file_keep_votes
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_keep_votes);
+
+    INSERT INTO file_keep_votes(hash, voter_node_id, voted_at)
+    SELECT hash, voter_node_id, voted_at FROM _mig24_file_keep_votes;
+
+    DROP TABLE _mig24_file_keep_votes;
+
+    -- 7. file_seeds: deduplicate per (LOWER(hash), peer_node_id).
+    CREATE TEMP TABLE _mig24_file_seeds AS
+    SELECT
+        LOWER(hash) AS hash,
+        peer_node_id,
+        MAX(last_seen_at) AS last_seen_at
+    FROM file_seeds
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM file_seeds WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash), peer_node_id;
+
+    DELETE FROM file_seeds
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_seeds);
+
+    INSERT INTO file_seeds(hash, peer_node_id, last_seen_at)
+    SELECT hash, peer_node_id, last_seen_at FROM _mig24_file_seeds;
+
+    DROP TABLE _mig24_file_seeds;
+
+    -- 8. file_ratings: deduplicate per (LOWER(hash), voter_node_id), keeping latest vote.
+    CREATE TEMP TABLE _mig24_file_ratings AS
+    SELECT hash, voter_node_id, rating, voted_at
+    FROM (
+        SELECT
+            LOWER(hash) AS hash,
+            voter_node_id,
+            rating,
+            voted_at,
+            ROW_NUMBER() OVER (
+                PARTITION BY LOWER(hash), voter_node_id
+                ORDER BY voted_at DESC, CASE WHEN hash = LOWER(hash) THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM file_ratings
+        WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM file_ratings WHERE hash != LOWER(hash))
+    )
+    WHERE rn = 1;
+
+    DELETE FROM file_ratings
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_ratings);
+
+    INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
+    SELECT hash, voter_node_id, rating, voted_at FROM _mig24_file_ratings;
+
+    DROP TABLE _mig24_file_ratings;
+
+    -- 9. file_stars: deduplicate per LOWER(hash).
+    CREATE TEMP TABLE _mig24_file_stars AS
+    SELECT
+        LOWER(hash) AS hash,
+        MIN(starred_at) AS starred_at
+    FROM file_stars
+    WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM file_stars WHERE hash != LOWER(hash))
+    GROUP BY LOWER(hash);
+
+    DELETE FROM file_stars
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_file_stars);
+
+    INSERT INTO file_stars(hash, starred_at)
+    SELECT hash, starred_at FROM _mig24_file_stars;
+
+    DROP TABLE _mig24_file_stars;
+
+    -- 10. transfer_resume_queue: deduplicate per LOWER(hash), keeping most recently updated row.
+    CREATE TEMP TABLE _mig24_transfer_resume_queue AS
+    SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at
+    FROM (
+        SELECT
+            LOWER(hash) AS hash,
+            name,
+            total_bytes,
+            received_bytes,
+            source_peer,
+            created_at,
+            updated_at,
+            ROW_NUMBER() OVER (
+                PARTITION BY LOWER(hash)
+                ORDER BY updated_at DESC, CASE WHEN hash = LOWER(hash) THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM transfer_resume_queue
+        WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM transfer_resume_queue WHERE hash != LOWER(hash))
+    )
+    WHERE rn = 1;
+
+    DELETE FROM transfer_resume_queue
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_transfer_resume_queue);
+
+    INSERT INTO transfer_resume_queue(hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at)
+    SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at FROM _mig24_transfer_resume_queue;
+
+    DROP TABLE _mig24_transfer_resume_queue;
+
+    -- 11. catalog_entry_senders: deduplicate per LOWER(hash), preferring existing lowercase row.
+    CREATE TEMP TABLE _mig24_catalog_entry_senders AS
+    SELECT hash, sender_peer_id
+    FROM (
+        SELECT
+            LOWER(hash) AS hash,
+            sender_peer_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY LOWER(hash)
+                ORDER BY CASE WHEN hash = LOWER(hash) THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM catalog_entry_senders
+        WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM catalog_entry_senders WHERE hash != LOWER(hash))
+    )
+    WHERE rn = 1;
+
+    DELETE FROM catalog_entry_senders
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_catalog_entry_senders);
+
+    INSERT INTO catalog_entry_senders(hash, sender_peer_id)
+    SELECT hash, sender_peer_id FROM _mig24_catalog_entry_senders;
+
+    DROP TABLE _mig24_catalog_entry_senders;
+
+    -- 12. seeding_receipts: hash is not part of a UNIQUE constraint, so direct lowercase update is safe.
+    UPDATE seeding_receipts SET hash = LOWER(hash) WHERE hash != LOWER(hash);
+
+    COMMIT;
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
@@ -1703,15 +1980,15 @@ mod tests {
         )
         .unwrap();
 
-        // Run all remaining migrations (2..=23)
+        // Run all remaining migrations (2..=24)
         apply_migrations_to_conn(&conn).unwrap();
 
-        // Verify final user_version == 23
+        // Verify final user_version == 24
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
 
         // Verify preserved row + written_at (M0009) and catalog_first_seen_at (M0012) backfills
         let (size, last_acc, pinned, written_at, catalog_first_seen_at): (i64, i64, i64, Option<i64>, Option<i64>) = conn
@@ -2294,5 +2571,212 @@ mod tests {
             Some("true")
         );
         assert!(dir.path().join(ONBOARDING_COMPLETE_FILE).exists());
+    }
+
+    #[test]
+    fn test_migration_0024_normalizes_uppercase_hashes_and_deduplicates_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+
+        let h1_lower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h1_upper = h1_lower.to_ascii_uppercase();
+        let h2_lower = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let h2_upper = h2_lower.to_ascii_uppercase();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for sql in &MIGRATIONS[..23] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 23;").unwrap();
+
+            // local_blobs: lowercase unquarantined + uppercase quarantined & pinned collision
+            conn.execute(
+                "INSERT INTO local_blobs(hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined, quarantine_expires_at)
+                 VALUES(?1, 100, 1000, 0, 'notes.pdf', 'owner_a', 0, 0, NULL)",
+                params![h1_lower],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_blobs(hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined, quarantine_expires_at)
+                 VALUES(?1, 100, 2000, 1, 'spoof.pdf', 'owner_b', 1500, 1, 9999999999)",
+                params![h1_upper],
+            )
+            .unwrap();
+            // Uppercase-only row
+            conn.execute(
+                "INSERT INTO local_blobs(hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined)
+                 VALUES(?1, 200, 1500, 0, 'upper_only.pdf', 'owner_a', 1500, 0)",
+                params![h2_upper],
+            )
+            .unwrap();
+
+            // blocked_blobs: collision + uppercase-only
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES(?1, 100, 'local reason')",
+                params![h1_lower],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES(?1, 200, 'upper reason')",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES(?1, 300, 'blocked upper')",
+                params![h2_upper],
+            )
+            .unwrap();
+
+            // deleted_blobs: older lowercase + newer uppercase collision
+            conn.execute(
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature) VALUES(?1, 'owner_a', 100, 'sig_old')",
+                params![h1_lower],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature) VALUES(?1, 'owner_a', 200, 'sig_new')",
+                params![h1_upper],
+            )
+            .unwrap();
+
+            // quarantine_reports, votes, seeds, ratings, stars, resume queue, senders, receipts
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES(?1, 'rep1', 100, 'spam')",
+                params![h1_lower],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES(?1, 'rep1', 200, 'malware')",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES(?1, 'v1', 100)",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES(?1, 'v1', 100)",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES(?1, 'p1', 100)",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at) VALUES(?1, 'v1', 1, 100)",
+                params![h1_lower],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at) VALUES(?1, 'v1', -1, 200)",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_stars(hash, starred_at) VALUES(?1, 100)",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transfer_resume_queue(hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at)
+                 VALUES(?1, 'notes.pdf', 100, 50, 'p1', 100, 200)",
+                params![h1_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO catalog_entry_senders(hash, sender_peer_id) VALUES(?1, 'sender_a')",
+                params![h2_upper],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+                 VALUES(?1, 's1', 'r1', 100, 100, 'sig1')",
+                params![h1_upper],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.lock();
+
+        for table in [
+            "local_blobs",
+            "blocked_blobs",
+            "deleted_blobs",
+            "quarantine_reports",
+            "file_delete_votes",
+            "file_keep_votes",
+            "file_seeds",
+            "file_ratings",
+            "file_stars",
+            "transfer_resume_queue",
+            "catalog_entry_senders",
+            "seeding_receipts",
+        ] {
+            let non_lower: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE hash != LOWER(hash)"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(non_lower, 0, "table {table} must contain only lowercase hashes");
+        }
+
+        // Verify stricter quarantine, pinned, written_at, and lowercase name/owner retained
+        let (name, owner, pinned, written_at, is_quar, quar_exp): (
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<i64>,
+            i64,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT name, owner_node_id, is_pinned, written_at, is_quarantined, quarantine_expires_at
+                 FROM local_blobs WHERE hash = ?1",
+                params![h1_lower],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("notes.pdf"));
+        assert_eq!(owner.as_deref(), Some("owner_a"));
+        assert_eq!(pinned, 1);
+        assert_eq!(written_at, Some(1500));
+        assert_eq!(is_quar, 1);
+        assert_eq!(quar_exp, Some(9999999999));
+
+        // Verify blocked_blobs deduplicated & retained
+        let blocked_at: i64 = conn
+            .query_row(
+                "SELECT blocked_at FROM blocked_blobs WHERE hash = ?1",
+                params![h1_lower],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocked_at, 200);
+        let h2_blocked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocked_blobs WHERE hash = ?1",
+                params![h2_lower],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h2_blocked, 1);
+
+        // Verify deleted_blobs kept newest atomic tuple
+        let (del_at, sig): (i64, String) = conn
+            .query_row(
+                "SELECT deleted_at, signature FROM deleted_blobs WHERE hash = ?1",
+                params![h1_lower],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(del_at, 200);
+        assert_eq!(sig, "sig_new");
     }
 }

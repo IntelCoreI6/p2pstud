@@ -4134,4 +4134,90 @@ mod tests {
         assert_eq!(crate::storage::blob_tracker::get_file_ratings(&db, phantom_hash).unwrap(), (0, 0, 0));
         assert_eq!(crate::storage::blob_tracker::get_quarantine_report_count(&db, phantom_hash).unwrap(), 0);
     }
+
+    #[tokio::test]
+    async fn sync_rejects_uppercase_blob_hashes_across_all_ingestion_messages() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let peer_sk = SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let lower = iroh_blobs::Hash::new(b"uppercase sync bypass test").to_hex().to_string();
+        let upper = lower.to_ascii_uppercase();
+        let mixed = format!("{}{}", &lower[..63], lower[63..].to_ascii_uppercase());
+
+        assert!(is_valid_blob_hash(&lower));
+        assert!(!is_valid_blob_hash(&upper));
+        if mixed != lower {
+            assert!(!is_valid_blob_hash(&mixed));
+        }
+
+        // Pre-block the canonical lowercase hash; uppercase announcements must still be rejected.
+        crate::storage::blob_tracker::block_blob(&db, &lower, Some("harmful")).unwrap();
+
+        // 1. FileAdded with uppercase hash
+        let upper_record = BlobRecord {
+            hash: upper.clone(),
+            name: Some("Course/bypass.pdf".to_string()),
+            size_bytes: 512,
+            owner_node_id: Some(peer_id.clone()),
+            ..Default::default()
+        };
+        handler
+            .handle_message(SyncMessage::FileAdded(upper_record.clone()), Some(&peer_id))
+            .await
+            .unwrap();
+        assert!(get_blob(&db, &lower).unwrap().is_none());
+
+        // 2. CatalogDump with uppercase hash
+        let dump_lower = iroh_blobs::Hash::new(b"dump uppercase test").to_hex().to_string();
+        let dump_upper = dump_lower.to_ascii_uppercase();
+        handler
+            .handle_message(
+                SyncMessage::CatalogDump(vec![BlobRecord {
+                    hash: dump_upper.clone(),
+                    name: Some("Course/dump.pdf".to_string()),
+                    size_bytes: 256,
+                    owner_node_id: Some(peer_id.clone()),
+                    ..Default::default()
+                }]),
+                Some(&peer_id),
+            )
+            .await
+            .unwrap();
+        assert!(get_blob(&db, &dump_lower).unwrap().is_none());
+
+        // 3. CompactCatalogDump with uppercase hash
+        let compact_lower = iroh_blobs::Hash::new(b"compact uppercase test").to_hex().to_string();
+        let compact_upper = compact_lower.to_ascii_uppercase();
+        handler
+            .handle_message(
+                SyncMessage::CompactCatalogDump(vec![CompactCatalogEntry {
+                    hash: compact_upper.clone(),
+                    name: Some("Course/compact.pdf".to_string()),
+                    size_bytes: 256,
+                    owner_node_id: Some(peer_id.clone()),
+                    is_cached: true,
+                    voted_delete: false,
+                    voted_keep: false,
+                }]),
+                Some(&peer_id),
+            )
+            .await
+            .unwrap();
+        assert!(get_blob(&db, &compact_lower).unwrap().is_none());
+
+        // 4. FileDeletedTombstone with uppercase hash
+        let tomb_lower = iroh_blobs::Hash::new(b"tombstone uppercase test").to_hex().to_string();
+        let tomb_upper = tomb_lower.to_ascii_uppercase();
+        let now = crate::storage::blob_tracker::now_unix();
+        let upper_tombstone =
+            DeletionTombstone::create_signed(tomb_upper.clone(), peer_id.clone(), now, &peer_sk);
+        handler
+            .handle_message(SyncMessage::FileDeletedTombstone(upper_tombstone), Some(&peer_id))
+            .await
+            .unwrap();
+        assert!(!crate::storage::blob_tracker::is_blob_tombstoned(&db, &tomb_lower).unwrap());
+    }
 }

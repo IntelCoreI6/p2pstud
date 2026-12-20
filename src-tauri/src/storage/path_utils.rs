@@ -587,15 +587,16 @@ impl DiskSizeCache {
     }
 }
 
-/// Validate that a blob hash is strictly a 64-character ASCII hexadecimal BLAKE3 digest.
-/// Rejects path separators, traversal sequences, whitespace, and malformed strings.
+/// Validate that a blob hash is strictly a 64-character canonical lowercase ASCII hexadecimal BLAKE3 digest.
+/// Rejects uppercase A-F, path separators, traversal sequences, whitespace, and malformed strings.
 pub fn is_valid_blob_hash(h: &str) -> bool {
-    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Remove physical blob files (.data, .obao4, .sizes4, .bitfield) from disk.
 pub fn delete_blob_files_from_disk(blob_dir: &Path, hash: &str) {
-    if !is_valid_blob_hash(hash) {
+    let hash = hash.to_ascii_lowercase();
+    if !is_valid_blob_hash(&hash) {
         tracing::warn!(hash = %hash, "Refusing to delete disk blob files for invalid hash");
         return;
     }
@@ -973,5 +974,31 @@ mod tests {
                 "safe_join_new must reject dangling symlink pointing outside base"
             );
         }
+    }
+
+    #[test]
+    fn is_valid_blob_hash_requires_canonical_lowercase_hex_and_disk_cleanup_normalizes() {
+        let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper = lower.to_ascii_uppercase();
+        let mixed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF";
+
+        assert!(is_valid_blob_hash(lower));
+        assert!(!is_valid_blob_hash(&upper));
+        assert!(!is_valid_blob_hash(mixed));
+        assert!(!is_valid_blob_hash(&lower[..63]));
+        assert!(!is_valid_blob_hash(&format!("{lower}0")));
+
+        // Disk cleanup should normalize uppercase hash to delete canonical lowercase blob files.
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let data_file = data_dir.join(format!("{lower}.data"));
+        let obao_file = dir.path().join(format!("{lower}.obao4"));
+        std::fs::write(&data_file, b"payload").unwrap();
+        std::fs::write(&obao_file, b"outboard").unwrap();
+
+        delete_blob_files_from_disk(dir.path(), &upper);
+        assert!(!data_file.exists(), "lowercase .data file should be removed");
+        assert!(!obao_file.exists(), "lowercase .obao4 file should be removed");
     }
 }
