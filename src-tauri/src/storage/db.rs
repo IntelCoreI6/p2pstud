@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 const ONBOARDING_COMPLETE_KEY: &str = "onboarding_complete";
 const ONBOARDING_COMPLETE_FILE: &str = "onboarding_complete.txt";
 
+/// Default campus Wi-Fi SSIDs pre-seeded with the `campus` stealth profile.
+pub(crate) const DEFAULT_CAMPUS_SSIDS: &[&str] = &[
+    "eduroam",
+    "eduroam-2.4",
+    "campusroam",
+    "campusroam-2.4",
+];
+
 /// Information about a network database instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkDatabaseInfo {
@@ -273,14 +281,21 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_local_blobs_written_at
         ON local_blobs(written_at);
     "#,
-    // Migration 0024 — Normalize any pre-existing uppercase blob hashes to canonical lowercase
+    // Migration 0024 — Seed 2.4 GHz campus SSIDs (eduroam-2.4, campusroam-2.4) as campus stealth rules
+    r#"
+    INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+        VALUES ('eduroam-2.4', 'campus', unixepoch());
+    INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+        VALUES ('campusroam-2.4', 'campus', unixepoch());
+    "#,
+    // Migration 0025 — Normalize any pre-existing uppercase blob hashes to canonical lowercase
     // while deduplicating primary-key collisions and retaining stricter blocked/quarantined state.
     r#"
     BEGIN IMMEDIATE;
 
     -- 1. local_blobs: merge case-variant rows into canonical lowercase, retaining stricter
     -- quarantine state, pinned protection, and local presence.
-    CREATE TEMP TABLE _mig24_local_blobs AS
+    CREATE TEMP TABLE _mig25_local_blobs AS
     SELECT
         LOWER(hash) AS hash,
         COALESCE(
@@ -311,7 +326,7 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash);
 
     DELETE FROM local_blobs
-    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_local_blobs);
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig25_local_blobs);
 
     INSERT INTO local_blobs(
         hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id,
@@ -322,12 +337,12 @@ const MIGRATIONS: &[&str] = &[
         hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id,
         deletion_scheduled_at, written_at, is_quarantined, quarantine_expires_at,
         catalog_first_seen_at, last_any_seed_seen_at
-    FROM _mig24_local_blobs;
+    FROM _mig25_local_blobs;
 
-    DROP TABLE _mig24_local_blobs;
+    DROP TABLE _mig25_local_blobs;
 
     -- 2. blocked_blobs: deduplicate case variants, preserving the blocked entry and latest timestamp.
-    CREATE TEMP TABLE _mig24_blocked_blobs AS
+    CREATE TEMP TABLE _mig25_blocked_blobs AS
     SELECT
         LOWER(hash) AS hash,
         MAX(blocked_at) AS blocked_at,
@@ -340,15 +355,15 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash);
 
     DELETE FROM blocked_blobs
-    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_blocked_blobs);
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig25_blocked_blobs);
 
     INSERT INTO blocked_blobs(hash, blocked_at, reason)
-    SELECT hash, blocked_at, reason FROM _mig24_blocked_blobs;
+    SELECT hash, blocked_at, reason FROM _mig25_blocked_blobs;
 
-    DROP TABLE _mig24_blocked_blobs;
+    DROP TABLE _mig25_blocked_blobs;
 
     -- 3. deleted_blobs: deduplicate case variants, keeping the newest atomic tombstone tuple.
-    CREATE TEMP TABLE _mig24_deleted_blobs AS
+    CREATE TEMP TABLE _mig25_deleted_blobs AS
     SELECT hash, owner_node_id, deleted_at, signature
     FROM (
         SELECT
@@ -366,15 +381,15 @@ const MIGRATIONS: &[&str] = &[
     WHERE rn = 1;
 
     DELETE FROM deleted_blobs
-    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_deleted_blobs);
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig25_deleted_blobs);
 
     INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-    SELECT hash, owner_node_id, deleted_at, signature FROM _mig24_deleted_blobs;
+    SELECT hash, owner_node_id, deleted_at, signature FROM _mig25_deleted_blobs;
 
-    DROP TABLE _mig24_deleted_blobs;
+    DROP TABLE _mig25_deleted_blobs;
 
     -- 4. quarantine_reports: deduplicate per (LOWER(hash), reporter_node_id).
-    CREATE TEMP TABLE _mig24_quarantine_reports AS
+    CREATE TEMP TABLE _mig25_quarantine_reports AS
     SELECT
         LOWER(hash) AS hash,
         reporter_node_id,
@@ -388,15 +403,15 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash), reporter_node_id;
 
     DELETE FROM quarantine_reports
-    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_quarantine_reports);
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig25_quarantine_reports);
 
     INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
-    SELECT hash, reporter_node_id, reported_at, reason FROM _mig24_quarantine_reports;
+    SELECT hash, reporter_node_id, reported_at, reason FROM _mig25_quarantine_reports;
 
-    DROP TABLE _mig24_quarantine_reports;
+    DROP TABLE _mig25_quarantine_reports;
 
     -- 5. file_delete_votes: deduplicate per (LOWER(hash), voter_node_id).
-    CREATE TEMP TABLE _mig24_file_delete_votes AS
+    CREATE TEMP TABLE _mig25_file_delete_votes AS
     SELECT
         LOWER(hash) AS hash,
         voter_node_id,
@@ -406,15 +421,15 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash), voter_node_id;
 
     DELETE FROM file_delete_votes
-    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_delete_votes);
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig25_file_delete_votes);
 
     INSERT INTO file_delete_votes(hash, voter_node_id, voted_at)
-    SELECT hash, voter_node_id, voted_at FROM _mig24_file_delete_votes;
+    SELECT hash, voter_node_id, voted_at FROM _mig25_file_delete_votes;
 
-    DROP TABLE _mig24_file_delete_votes;
+    DROP TABLE _mig25_file_delete_votes;
 
     -- 6. file_keep_votes: deduplicate per (LOWER(hash), voter_node_id).
-    CREATE TEMP TABLE _mig24_file_keep_votes AS
+    CREATE TEMP TABLE _mig25_file_keep_votes AS
     SELECT
         LOWER(hash) AS hash,
         voter_node_id,
@@ -424,15 +439,15 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash), voter_node_id;
 
     DELETE FROM file_keep_votes
-    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_keep_votes);
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig25_file_keep_votes);
 
     INSERT INTO file_keep_votes(hash, voter_node_id, voted_at)
-    SELECT hash, voter_node_id, voted_at FROM _mig24_file_keep_votes;
+    SELECT hash, voter_node_id, voted_at FROM _mig25_file_keep_votes;
 
-    DROP TABLE _mig24_file_keep_votes;
+    DROP TABLE _mig25_file_keep_votes;
 
     -- 7. file_seeds: deduplicate per (LOWER(hash), peer_node_id).
-    CREATE TEMP TABLE _mig24_file_seeds AS
+    CREATE TEMP TABLE _mig25_file_seeds AS
     SELECT
         LOWER(hash) AS hash,
         peer_node_id,
@@ -442,15 +457,15 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash), peer_node_id;
 
     DELETE FROM file_seeds
-    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_seeds);
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig25_file_seeds);
 
     INSERT INTO file_seeds(hash, peer_node_id, last_seen_at)
-    SELECT hash, peer_node_id, last_seen_at FROM _mig24_file_seeds;
+    SELECT hash, peer_node_id, last_seen_at FROM _mig25_file_seeds;
 
-    DROP TABLE _mig24_file_seeds;
+    DROP TABLE _mig25_file_seeds;
 
     -- 8. file_ratings: deduplicate per (LOWER(hash), voter_node_id), keeping latest vote.
-    CREATE TEMP TABLE _mig24_file_ratings AS
+    CREATE TEMP TABLE _mig25_file_ratings AS
     SELECT hash, voter_node_id, rating, voted_at
     FROM (
         SELECT
@@ -468,15 +483,15 @@ const MIGRATIONS: &[&str] = &[
     WHERE rn = 1;
 
     DELETE FROM file_ratings
-    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig24_file_ratings);
+    WHERE LOWER(hash) IN (SELECT DISTINCT hash FROM _mig25_file_ratings);
 
     INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
-    SELECT hash, voter_node_id, rating, voted_at FROM _mig24_file_ratings;
+    SELECT hash, voter_node_id, rating, voted_at FROM _mig25_file_ratings;
 
-    DROP TABLE _mig24_file_ratings;
+    DROP TABLE _mig25_file_ratings;
 
     -- 9. file_stars: deduplicate per LOWER(hash).
-    CREATE TEMP TABLE _mig24_file_stars AS
+    CREATE TEMP TABLE _mig25_file_stars AS
     SELECT
         LOWER(hash) AS hash,
         MIN(starred_at) AS starred_at
@@ -485,15 +500,15 @@ const MIGRATIONS: &[&str] = &[
     GROUP BY LOWER(hash);
 
     DELETE FROM file_stars
-    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_file_stars);
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig25_file_stars);
 
     INSERT INTO file_stars(hash, starred_at)
-    SELECT hash, starred_at FROM _mig24_file_stars;
+    SELECT hash, starred_at FROM _mig25_file_stars;
 
-    DROP TABLE _mig24_file_stars;
+    DROP TABLE _mig25_file_stars;
 
     -- 10. transfer_resume_queue: deduplicate per LOWER(hash), keeping most recently updated row.
-    CREATE TEMP TABLE _mig24_transfer_resume_queue AS
+    CREATE TEMP TABLE _mig25_transfer_resume_queue AS
     SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at
     FROM (
         SELECT
@@ -514,15 +529,15 @@ const MIGRATIONS: &[&str] = &[
     WHERE rn = 1;
 
     DELETE FROM transfer_resume_queue
-    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_transfer_resume_queue);
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig25_transfer_resume_queue);
 
     INSERT INTO transfer_resume_queue(hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at)
-    SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at FROM _mig24_transfer_resume_queue;
+    SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at FROM _mig25_transfer_resume_queue;
 
-    DROP TABLE _mig24_transfer_resume_queue;
+    DROP TABLE _mig25_transfer_resume_queue;
 
     -- 11. catalog_entry_senders: deduplicate per LOWER(hash), preferring existing lowercase row.
-    CREATE TEMP TABLE _mig24_catalog_entry_senders AS
+    CREATE TEMP TABLE _mig25_catalog_entry_senders AS
     SELECT hash, sender_peer_id
     FROM (
         SELECT
@@ -538,12 +553,12 @@ const MIGRATIONS: &[&str] = &[
     WHERE rn = 1;
 
     DELETE FROM catalog_entry_senders
-    WHERE LOWER(hash) IN (SELECT hash FROM _mig24_catalog_entry_senders);
+    WHERE LOWER(hash) IN (SELECT hash FROM _mig25_catalog_entry_senders);
 
     INSERT INTO catalog_entry_senders(hash, sender_peer_id)
-    SELECT hash, sender_peer_id FROM _mig24_catalog_entry_senders;
+    SELECT hash, sender_peer_id FROM _mig25_catalog_entry_senders;
 
-    DROP TABLE _mig24_catalog_entry_senders;
+    DROP TABLE _mig25_catalog_entry_senders;
 
     -- 12. seeding_receipts: hash is not part of a UNIQUE constraint, so direct lowercase update is safe.
     UPDATE seeding_receipts SET hash = LOWER(hash) WHERE hash != LOWER(hash);
@@ -1395,16 +1410,13 @@ impl Database {
 
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM network_ssid_rules", [])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
-             VALUES ('eduroam', 'campus', unixepoch())",
-            [],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
-             VALUES ('campusroam', 'campus', unixepoch())",
-            [],
-        )?;
+        for ssid in DEFAULT_CAMPUS_SSIDS {
+            tx.execute(
+                "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+                 VALUES (?1, 'campus', unixepoch())",
+                params![ssid],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1980,15 +1992,14 @@ mod tests {
         )
         .unwrap();
 
-        // Run all remaining migrations (2..=24)
+        // Run all remaining migrations (2..=latest)
         apply_migrations_to_conn(&conn).unwrap();
 
-        // Verify final user_version == 24
+        // Verify final user_version matches MIGRATIONS.len()
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
-        assert_eq!(version, 24);
 
         // Verify preserved row + written_at (M0009) and catalog_first_seen_at (M0012) backfills
         let (size, last_acc, pinned, written_at, catalog_first_seen_at): (i64, i64, i64, Option<i64>, Option<i64>) = conn
@@ -2072,7 +2083,7 @@ mod tests {
         )
         .unwrap();
 
-        // Apply migrations 15..=23
+        // Apply migrations 15..=latest
         apply_migrations_to_conn(&conn).unwrap();
 
         let version: i64 = conn
@@ -2574,7 +2585,115 @@ mod tests {
     }
 
     #[test]
-    fn test_migration_0024_normalizes_uppercase_hashes_and_deduplicates_conflicts() {
+    fn test_migration_0024_seeds_campus_2_4_ssids_on_fresh_upgrade_and_clear() {
+        // 1. Fresh DB seeds all four default campus SSIDs
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("fresh.db")).unwrap();
+        {
+            let conn = db.lock();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, MIGRATIONS.len() as i64);
+
+            for ssid in DEFAULT_CAMPUS_SSIDS {
+                let profile: String = conn
+                    .query_row(
+                        "SELECT profile FROM network_ssid_rules WHERE ssid = ?1",
+                        params![ssid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(profile, "campus", "Expected {ssid} seeded as campus");
+            }
+        }
+
+        // 2. clear_network_ssid_rules removes custom rules and restores all four defaults
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO network_ssid_rules(ssid, profile, added_at) VALUES ('HomeWiFi', 'trusted', unixepoch())",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM network_ssid_rules WHERE ssid = 'campusroam-2.4'",
+                [],
+            )
+            .unwrap();
+        }
+        db.clear_network_ssid_rules().unwrap();
+        {
+            let conn = db.lock();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM network_ssid_rules", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, DEFAULT_CAMPUS_SSIDS.len() as i64);
+
+            for ssid in DEFAULT_CAMPUS_SSIDS {
+                let profile: String = conn
+                    .query_row(
+                        "SELECT profile FROM network_ssid_rules WHERE ssid = ?1",
+                        params![ssid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    profile, "campus",
+                    "Expected {ssid} restored as campus after clear_network_ssid_rules"
+                );
+            }
+        }
+
+        // 3. Incremental upgrade from user_version = 23 seeds missing 2.4 GHz rules and
+        //    preserves any existing custom rule via INSERT OR IGNORE
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..23] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 23;").unwrap();
+
+        // Simulate a user who already customized eduroam-2.4 before upgrading
+        conn.execute(
+            "INSERT INTO network_ssid_rules(ssid, profile, added_at)
+             VALUES ('eduroam-2.4', 'trusted', 1700000000)",
+            [],
+        )
+        .unwrap();
+
+        apply_migrations_to_conn(&conn).unwrap();
+        // Re-running is idempotent
+        apply_migrations_to_conn(&conn).unwrap();
+
+        let upgraded_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(upgraded_version, MIGRATIONS.len() as i64);
+
+        let eduroam_24_profile: String = conn
+            .query_row(
+                "SELECT profile FROM network_ssid_rules WHERE ssid = 'eduroam-2.4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            eduroam_24_profile, "trusted",
+            "Migration 0024 must preserve pre-existing custom rule via INSERT OR IGNORE"
+        );
+
+        let campusroam_24_profile: String = conn
+            .query_row(
+                "SELECT profile FROM network_ssid_rules WHERE ssid = 'campusroam-2.4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(campusroam_24_profile, "campus");
+    }
+
+    #[test]
+    fn test_migration_0025_normalizes_uppercase_hashes_and_deduplicates_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("p2pstud.db");
 
@@ -2585,10 +2704,10 @@ mod tests {
 
         {
             let conn = Connection::open(&db_path).unwrap();
-            for sql in &MIGRATIONS[..23] {
+            for sql in &MIGRATIONS[..24] {
                 conn.execute_batch(sql).unwrap();
             }
-            conn.execute_batch("PRAGMA user_version = 23;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 24;").unwrap();
 
             // local_blobs: lowercase unquarantined + uppercase quarantined & pinned collision
             conn.execute(
