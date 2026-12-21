@@ -555,10 +555,28 @@ pub fn apply_network_profile_to_endpoint(endpoint: &Endpoint, profile: NetworkPr
     }
 }
 
+fn is_valid_peer_relay_url(relay: &RelayUrl) -> bool {
+    crate::p2p::relay::validate_https_remote_url(relay.as_str()).is_ok()
+}
+
+fn is_valid_campus_relay_url(relay: &RelayUrl) -> bool {
+    crate::p2p::relay::validate_https_remote_url(relay.as_str())
+        .map(|url| url.port_or_known_default() == Some(443))
+        .unwrap_or(false)
+}
+
 /// Sanitize an `EndpointAddr` for the current network profile.
-/// When in `Campus` (Eduroam) stealth mode, strips all direct socket IP addresses so the node
-/// does not spray high-port UDP packets to external machines (which triggers campus IDS/firewall alerts).
-/// All traffic is strictly forced through port 443 HTTPS relay (`EU_RELAY_URL`).
+///
+/// - In `Campus` (Eduroam) stealth mode: strips all direct socket IP addresses and discards
+///   all peer-advertised relay URLs so untrusted peers cannot trigger high-port UDP alerts or
+///   direct outbound connections to arbitrary servers. Only validated local `fallback_relays`
+///   or `EU_RELAY_URL` on HTTPS port 443 are retained.
+/// - In `Trusted` mode: retains direct IP addresses and only peer-advertised relay URLs that
+///   pass `validate_https_remote_url`, falling back to validated `fallback_relays` or
+///   `EU_RELAY_URL` when no valid relay URL remains.
+///
+/// Residual limitation: URL-level validation cannot prevent DNS rebinding against a public
+/// hostname that resolves to a private IP at dial time unless Iroh adds a custom DNS/dialer hook.
 pub fn sanitize_endpoint_addr(
     db: &Database,
     addr: EndpointAddr,
@@ -569,11 +587,15 @@ pub fn sanitize_endpoint_addr(
 
     if profile == NetworkProfile::Campus {
         let mut clean = EndpointAddr::from(addr.id);
-        for relay in addr.relay_urls() {
-            clean = clean.with_relay_url(relay.clone());
-        }
         for relay in fallback_relays {
-            clean = clean.with_relay_url(relay);
+            if is_valid_campus_relay_url(&relay) {
+                clean = clean.with_relay_url(relay);
+            } else {
+                tracing::warn!(
+                    relay = %relay,
+                    "Dropped unsafe or non-443 fallback relay URL in Campus mode"
+                );
+            }
         }
         if clean.relay_urls().next().is_none() {
             if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<RelayUrl>() {
@@ -582,18 +604,38 @@ pub fn sanitize_endpoint_addr(
         }
         clean
     } else {
-        let mut with_relays = addr;
-        if with_relays.relay_urls().next().is_none() {
-            for relay in fallback_relays {
-                with_relays = with_relays.with_relay_url(relay);
+        let mut clean = EndpointAddr::from(addr.id);
+        for ip in addr.ip_addrs() {
+            clean = clean.with_ip_addr(*ip);
+        }
+        for relay in addr.relay_urls() {
+            if is_valid_peer_relay_url(relay) {
+                clean = clean.with_relay_url(relay.clone());
+            } else {
+                tracing::warn!(
+                    relay = %relay,
+                    "Dropped unsafe peer-supplied relay URL"
+                );
             }
-            if with_relays.relay_urls().next().is_none() {
+        }
+        if clean.relay_urls().next().is_none() {
+            for relay in fallback_relays {
+                if is_valid_peer_relay_url(&relay) {
+                    clean = clean.with_relay_url(relay);
+                } else {
+                    tracing::warn!(
+                        relay = %relay,
+                        "Dropped unsafe fallback relay URL"
+                    );
+                }
+            }
+            if clean.relay_urls().next().is_none() {
                 if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<RelayUrl>() {
-                    with_relays = with_relays.with_relay_url(relay);
+                    clean = clean.with_relay_url(relay);
                 }
             }
         }
-        with_relays
+        clean
     }
 }
 
@@ -868,6 +910,130 @@ mod tests {
         // On Trusted: Direct IP is retained for fast local/direct P2P transfer
         assert_eq!(sanitized.ip_addrs().count(), 1);
         assert!(sanitized.relay_urls().any(|r| r == &relay_url));
+    }
+
+    #[test]
+    fn test_sanitize_endpoint_addr_campus_drops_peer_and_unsafe_or_non_443_relays() {
+        let (_dir, db) = make_test_db();
+        db.set_setting("network_profile_override", "campus").unwrap();
+
+        let secret = iroh::SecretKey::generate();
+        let direct_ip: std::net::SocketAddr = "192.168.1.100:54321".parse().unwrap();
+        let eu_relay: RelayUrl = crate::p2p::relay::EU_RELAY_URL.parse().unwrap();
+        let peer_public_relay: RelayUrl = "https://peer-relay.example.com/".parse().unwrap();
+        let local_valid_relay: RelayUrl = "https://trusted-campus.example.com/".parse().unwrap();
+        let non_443_relay: RelayUrl = "https://trusted-campus.example.com:8443/".parse().unwrap();
+        let http_relay: RelayUrl = "http://peer-relay.example.com/".parse().unwrap();
+        let loopback_relay: RelayUrl = "https://127.0.0.1/".parse().unwrap();
+        let rfc1918_relay: RelayUrl = "https://10.0.0.5/".parse().unwrap();
+        let link_local_relay: RelayUrl = "https://169.254.169.254/".parse().unwrap();
+        let cgnat_relay: RelayUrl = "https://100.64.0.1/".parse().unwrap();
+        let local_domain_relay: RelayUrl = "https://relay.local/".parse().unwrap();
+
+        // Peer advertises both valid public and malicious/internal relays plus a direct IP
+        let raw_addr = EndpointAddr::from(secret.public())
+            .with_ip_addr(direct_ip)
+            .with_relay_url(peer_public_relay.clone())
+            .with_relay_url(http_relay.clone())
+            .with_relay_url(loopback_relay.clone())
+            .with_relay_url(rfc1918_relay.clone())
+            .with_relay_url(link_local_relay.clone())
+            .with_relay_url(cgnat_relay.clone())
+            .with_relay_url(local_domain_relay.clone())
+            .with_relay_url(non_443_relay.clone());
+
+        // 1. With a valid port-443 local fallback plus invalid/non-443 fallbacks:
+        //    only the validated port-443 local fallback survives.
+        let sanitized = sanitize_endpoint_addr(
+            &db,
+            raw_addr.clone(),
+            vec![
+                non_443_relay.clone(),
+                http_relay.clone(),
+                loopback_relay.clone(),
+                local_valid_relay.clone(),
+            ],
+        );
+        assert_eq!(sanitized.ip_addrs().count(), 0);
+        let relays: Vec<RelayUrl> = sanitized.relay_urls().cloned().collect();
+        assert_eq!(relays, vec![local_valid_relay]);
+
+        // 2. When only invalid/non-443 fallbacks are supplied, fall back to EU_RELAY_URL.
+        let sanitized_fallback = sanitize_endpoint_addr(
+            &db,
+            raw_addr,
+            vec![non_443_relay, http_relay, loopback_relay, rfc1918_relay],
+        );
+        assert_eq!(sanitized_fallback.ip_addrs().count(), 0);
+        let fallback_relays: Vec<RelayUrl> = sanitized_fallback.relay_urls().cloned().collect();
+        assert_eq!(fallback_relays, vec![eu_relay]);
+    }
+
+    #[test]
+    fn test_sanitize_endpoint_addr_trusted_filters_unsafe_relays_and_keeps_valid() {
+        let (_dir, db) = make_test_db();
+        db.set_setting("network_profile_override", "trusted").unwrap();
+
+        let secret = iroh::SecretKey::generate();
+        let direct_ip: std::net::SocketAddr = "192.168.1.100:54321".parse().unwrap();
+        let eu_relay: RelayUrl = crate::p2p::relay::EU_RELAY_URL.parse().unwrap();
+        let valid_peer_relay: RelayUrl = "https://peer-relay.example.com/".parse().unwrap();
+        let local_fallback: RelayUrl = "https://local-relay.example.com/".parse().unwrap();
+
+        let unsafe_relays: Vec<RelayUrl> = [
+            "http://relay.example.com/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://192.168.1.1/",
+            "https://169.254.169.254/",
+            "https://[fe80::1]/",
+            "https://100.64.0.1/",
+            "https://localhost/",
+            "https://relay.local/",
+            "https://relay.internal/",
+            "https://relay.example.com:8443/",
+        ]
+        .into_iter()
+        .map(|u| u.parse::<RelayUrl>().unwrap())
+        .collect();
+
+        // 1. Peer advertises unsafe relays + one valid public HTTPS relay -> keeps valid + direct IP.
+        let mut mixed_addr = EndpointAddr::from(secret.public())
+            .with_ip_addr(direct_ip)
+            .with_relay_url(valid_peer_relay.clone());
+        for bad in &unsafe_relays {
+            mixed_addr = mixed_addr.with_relay_url(bad.clone());
+        }
+
+        let sanitized_mixed =
+            sanitize_endpoint_addr(&db, mixed_addr, vec![local_fallback.clone()]);
+        assert_eq!(sanitized_mixed.ip_addrs().count(), 1);
+        let mixed_relays: Vec<RelayUrl> = sanitized_mixed.relay_urls().cloned().collect();
+        assert_eq!(mixed_relays, vec![valid_peer_relay]);
+
+        // 2. Peer advertises ONLY unsafe relays -> falls back to validated local fallback.
+        let mut only_unsafe = EndpointAddr::from(secret.public()).with_ip_addr(direct_ip);
+        for bad in &unsafe_relays {
+            only_unsafe = only_unsafe.with_relay_url(bad.clone());
+        }
+
+        let sanitized_with_local =
+            sanitize_endpoint_addr(&db, only_unsafe.clone(), vec![local_fallback.clone()]);
+        assert_eq!(sanitized_with_local.ip_addrs().count(), 1);
+        assert_eq!(
+            sanitized_with_local.relay_urls().cloned().collect::<Vec<_>>(),
+            vec![local_fallback]
+        );
+
+        // 3. Peer advertises ONLY unsafe relays and no valid fallback -> falls back to EU_RELAY_URL.
+        let sanitized_eu = sanitize_endpoint_addr(&db, only_unsafe, unsafe_relays);
+        assert_eq!(sanitized_eu.ip_addrs().count(), 1);
+        assert_eq!(
+            sanitized_eu.relay_urls().cloned().collect::<Vec<_>>(),
+            vec![eu_relay]
+        );
     }
 
     #[test]

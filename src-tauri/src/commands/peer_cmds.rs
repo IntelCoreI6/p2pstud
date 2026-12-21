@@ -151,6 +151,19 @@ pub async fn get_node_addr(state: State<'_, AppState>) -> Result<String, String>
     Err("Iroh engine not yet started".to_string())
 }
 
+fn validate_peer_relay_url(url: &str) -> Result<(), String> {
+    crate::p2p::relay::validate_https_remote_url(url)
+        .map(|_| ())
+        .map_err(|e| format!("Invalid peer relay URL: {e}"))
+}
+
+fn validate_endpoint_addr_relays(addr: &iroh::EndpointAddr) -> Result<(), String> {
+    for relay in addr.relay_urls() {
+        validate_peer_relay_url(relay.as_str())?;
+    }
+    Ok(())
+}
+
 /// Parse any user-provided peer address representation into an `iroh::EndpointAddr`.
 /// Supports:
 /// 1. NodeTicket / EndpointTicket
@@ -165,12 +178,15 @@ pub fn parse_peer_address(input: &str, relay_url: Option<String>) -> Result<iroh
 
     // 1. Try parsing as EndpointTicket
     if let Ok(ticket) = iroh_tickets::endpoint::EndpointTicket::from_str(trimmed) {
-        return Ok(ticket.into());
+        let addr: iroh::EndpointAddr = ticket.into();
+        validate_endpoint_addr_relays(&addr)?;
+        return Ok(addr);
     }
 
     // 2. Try parsing as JSON EndpointAddr
     if trimmed.starts_with('{') {
         if let Ok(addr) = serde_json::from_str::<iroh::EndpointAddr>(trimmed) {
+            validate_endpoint_addr_relays(&addr)?;
             return Ok(addr);
         }
     }
@@ -186,8 +202,7 @@ pub fn parse_peer_address(input: &str, relay_url: Option<String>) -> Result<iroh
         if let Ok(socket) = ep.parse::<std::net::SocketAddr>() {
             addr = addr.with_ip_addr(socket);
         } else {
-            crate::p2p::relay::validate_https_remote_url(ep)
-                .map_err(|_| "Invalid peer relay URL: must be a public HTTPS URL".to_string())?;
+            validate_peer_relay_url(ep)?;
             if let Ok(relay) = ep.parse::<iroh::RelayUrl>() {
                 addr = addr.with_relay_url(relay);
             } else {
@@ -206,8 +221,7 @@ pub fn parse_peer_address(input: &str, relay_url: Option<String>) -> Result<iroh
     if let Some(r) = relay_url {
         let r_trimmed = r.trim();
         if !r_trimmed.is_empty() {
-            crate::p2p::relay::validate_https_remote_url(r_trimmed)
-                .map_err(|_| "Invalid peer relay URL: must be a public HTTPS URL".to_string())?;
+            validate_peer_relay_url(r_trimmed)?;
             if let Ok(relay) = r_trimmed.parse::<iroh::RelayUrl>() {
                 addr = addr.with_relay_url(relay);
             } else {
@@ -807,28 +821,62 @@ mod tests {
     async fn parse_peer_address_rejects_insecure_and_private_relay_urls() {
         let (state, _dir) = AppState::new_for_test().await;
         let node_id = get_node_id_impl(&state).await.unwrap();
+        let endpoint_id: iroh::EndpointId = node_id.parse().unwrap();
+        let valid_relay: iroh::RelayUrl = "https://euc1-1.relay.n0.iroh.link/".parse().unwrap();
 
-        // Public HTTPS relay URL succeeds
-        assert!(parse_peer_address(
-            &node_id,
-            Some("https://euc1-1.relay.n0.iroh.link/".to_string())
-        )
-        .is_ok());
+        // Public HTTPS relay URL succeeds across all 4 formats
+        assert!(parse_peer_address(&node_id, Some(valid_relay.to_string())).is_ok());
+        assert!(parse_peer_address(&format!("{node_id}@{valid_relay}"), None).is_ok());
 
-        // Plaintext HTTP and loopback/private relay URLs must be rejected
+        let valid_addr = iroh::EndpointAddr::from(endpoint_id).with_relay_url(valid_relay);
+        let valid_ticket = iroh_tickets::endpoint::EndpointTicket::new(valid_addr.clone()).to_string();
+        let valid_json = serde_json::to_string(&valid_addr).unwrap();
+        assert!(parse_peer_address(&valid_ticket, None).is_ok());
+        assert!(parse_peer_address(&valid_json, None).is_ok());
+
+        // Plaintext HTTP, loopback, RFC1918, link-local, CGNAT, local domains, and non-443 ports must be rejected
         for bad_relay in [
             "http://euc1-1.relay.n0.iroh.link/",
+            "https://127.0.0.1/",
             "https://127.0.0.1:8080/",
+            "https://[::1]/",
+            "https://10.0.0.1/",
+            "https://172.16.0.5/",
+            "https://192.168.1.10/",
             "http://169.254.169.254/",
+            "https://169.254.169.254/",
+            "https://[fe80::1]/",
+            "https://100.64.0.1/",
             "https://localhost/",
+            "https://relay.local/",
+            "https://relay.internal/",
+            "https://euc1-1.relay.n0.iroh.link:8443/",
         ] {
+            // Bare NodeId + relay_url
             assert!(
                 parse_peer_address(&node_id, Some(bad_relay.to_string())).is_err(),
                 "should reject relay_url={bad_relay}"
             );
+            // node_id@relay_url
             assert!(
                 parse_peer_address(&format!("{node_id}@{bad_relay}"), None).is_err(),
                 "should reject @relay={bad_relay}"
+            );
+
+            // EndpointTicket and JSON EndpointAddr with embedded unsafe relay URL
+            let bad_relay_url: iroh::RelayUrl = bad_relay.parse().unwrap();
+            let bad_addr = iroh::EndpointAddr::from(endpoint_id).with_relay_url(bad_relay_url);
+            let bad_ticket =
+                iroh_tickets::endpoint::EndpointTicket::new(bad_addr.clone()).to_string();
+            let bad_json = serde_json::to_string(&bad_addr).unwrap();
+
+            assert!(
+                parse_peer_address(&bad_ticket, None).is_err(),
+                "should reject EndpointTicket with relay={bad_relay}"
+            );
+            assert!(
+                parse_peer_address(&bad_json, None).is_err(),
+                "should reject JSON EndpointAddr with relay={bad_relay}"
             );
         }
     }
