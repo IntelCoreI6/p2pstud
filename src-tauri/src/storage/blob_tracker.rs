@@ -387,40 +387,48 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
         }
     }
 
-    // 2. If the file is known locally and this is a remote tombstone from the network,
-    // verify pinned immunity and that the tombstone owner matches the known non-null owner.
+    // 2. For remote tombstones, require the blob to exist locally with a matching non-null owner
+    // and not be locally pinned. Rejecting remote tombstones for unknown hashes prevents an
+    // attacker from preemptively censoring another owner's future upload without allowing
+    // unauthenticated catalog messages to erase signed tombstones.
     let mut had_local_blob = false;
     if !is_local_origin {
-        if let Ok(Some(existing)) = get_blob(db, &tombstone.hash) {
-            had_local_blob = true;
-            if existing.is_pinned {
-                tracing::warn!(
-                    hash = %tombstone.hash,
-                    signer = %tombstone.owner_node_id,
-                    "Rejected remote deletion tombstone: blob is locally pinned"
-                );
-                return Ok(false);
-            }
-            match existing.owner_node_id {
-                Some(ref known_owner) => {
-                    if !crate::storage::db::is_matching_node_id(known_owner, &tombstone.owner_node_id) {
-                        tracing::warn!(
-                            hash = %tombstone.hash,
-                            known_owner = %known_owner,
-                            signer = %tombstone.owner_node_id,
-                            "Rejected deletion tombstone: signer is not the registered owner of this file"
-                        );
-                        return Ok(false);
-                    }
-                }
-                None => {
+        let Some(existing) = get_blob(db, &tombstone.hash)? else {
+            tracing::debug!(
+                hash = %tombstone.hash,
+                signer = %tombstone.owner_node_id,
+                "Rejected remote deletion tombstone: blob is not known in local catalog"
+            );
+            return Ok(false);
+        };
+        had_local_blob = true;
+        if existing.is_pinned {
+            tracing::warn!(
+                hash = %tombstone.hash,
+                signer = %tombstone.owner_node_id,
+                "Rejected remote deletion tombstone: blob is locally pinned"
+            );
+            return Ok(false);
+        }
+        match existing.owner_node_id {
+            Some(ref known_owner) => {
+                if !crate::storage::db::is_matching_node_id(known_owner, &tombstone.owner_node_id) {
                     tracing::warn!(
                         hash = %tombstone.hash,
+                        known_owner = %known_owner,
                         signer = %tombstone.owner_node_id,
-                        "Rejected remote deletion tombstone: blob has no registered owner"
+                        "Rejected deletion tombstone: signer is not the registered owner of this file"
                     );
                     return Ok(false);
                 }
+            }
+            None => {
+                tracing::warn!(
+                    hash = %tombstone.hash,
+                    signer = %tombstone.owner_node_id,
+                    "Rejected remote deletion tombstone: blob has no registered owner"
+                );
+                return Ok(false);
             }
         }
     }
@@ -966,33 +974,11 @@ fn upsert_blob_internal(
         return Ok(());
     }
 
-    // SECURITY (TRACK-6): Never allow an untrusted remote catalog upsert (`!locally_present`)
-    // to purge a cryptographically verified deletion tombstone. Only a local upload
-    // (`locally_present == true`) may clear a mismatched tombstone.
-    if let Some(tombstone) = get_tombstone(db, hash)? {
-        if locally_present {
-            if let Some(owner) = owner_node_id {
-                if !crate::storage::db::is_matching_node_id(&tombstone.owner_node_id, owner) {
-                    tracing::warn!(
-                        hash = %hash,
-                        tombstone_owner = %tombstone.owner_node_id,
-                        file_owner = %owner,
-                        "Purging mismatched tombstone during local upload"
-                    );
-                    let conn = db.lock();
-                    let _ = conn.execute("DELETE FROM deleted_blobs WHERE hash = ?1", params![hash]);
-                } else {
-                    tracing::debug!(hash = %hash, "Skipping upsert for legitimately tombstoned blob");
-                    return Ok(());
-                }
-            } else {
-                tracing::debug!(hash = %hash, "Skipping upsert for tombstoned (deleted) blob");
-                return Ok(());
-            }
-        } else {
-            tracing::debug!(hash = %hash, "Skipping remote upsert for tombstoned (deleted) blob");
-            return Ok(());
-        }
+    // SECURITY (TRACK-6): Never purge signed deletion tombstones during catalog upserts.
+    // Intentional local re-uploads clear tombstones explicitly via `remove_deletion_tombstone`.
+    if is_blob_tombstoned(db, hash)? {
+        tracing::debug!(hash = %hash, "Skipping upsert for tombstoned (deleted) blob");
+        return Ok(());
     }
 
     let now = now_unix();
@@ -1687,43 +1673,50 @@ pub fn ingest_remote_tombstones_batch(
                 }
             }
 
-            // Check local blob pinned immunity and owner authorization (AUDIT-01)
+            // Check local blob existence, pinned immunity, and owner authorization (AUDIT-01).
+            // Rejecting remote tombstones for unknown hashes prevents preemptive non-owner censorship.
             let existing: Option<(i64, Option<String>)> = tx
                 .prepare_cached("SELECT is_pinned, owner_node_id FROM local_blobs WHERE hash = ?1")?
                 .query_row(params![t.hash], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
 
-            let mut had_local_blob = false;
-            if let Some((is_pinned_int, existing_owner)) = existing {
-                had_local_blob = true;
-                if is_pinned_int != 0 {
-                    tracing::warn!(
-                        hash = %t.hash,
-                        signer = %canon_owner,
-                        "Rejected remote deletion tombstone: blob is locally pinned"
-                    );
-                    continue;
-                }
-                match existing_owner {
-                    Some(ref known_owner) => {
-                        if !crate::storage::db::is_matching_node_id(known_owner, &canon_owner) {
-                            tracing::warn!(
-                                hash = %t.hash,
-                                known_owner = %known_owner,
-                                signer = %canon_owner,
-                                "Rejected deletion tombstone: signer is not the registered owner of this file"
-                            );
-                            continue;
-                        }
-                    }
-                    None => {
+            let Some((is_pinned_int, existing_owner)) = existing else {
+                tracing::debug!(
+                    hash = %t.hash,
+                    signer = %canon_owner,
+                    "Rejected remote deletion tombstone: blob is not known in local catalog"
+                );
+                continue;
+            };
+
+            let had_local_blob = true;
+            if is_pinned_int != 0 {
+                tracing::warn!(
+                    hash = %t.hash,
+                    signer = %canon_owner,
+                    "Rejected remote deletion tombstone: blob is locally pinned"
+                );
+                continue;
+            }
+            match existing_owner {
+                Some(ref known_owner) => {
+                    if !crate::storage::db::is_matching_node_id(known_owner, &canon_owner) {
                         tracing::warn!(
                             hash = %t.hash,
+                            known_owner = %known_owner,
                             signer = %canon_owner,
-                            "Rejected remote deletion tombstone: blob has no registered owner"
+                            "Rejected deletion tombstone: signer is not the registered owner of this file"
                         );
                         continue;
                     }
+                }
+                None => {
+                    tracing::warn!(
+                        hash = %t.hash,
+                        signer = %canon_owner,
+                        "Rejected remote deletion tombstone: blob has no registered owner"
+                    );
+                    continue;
                 }
             }
 
@@ -3528,6 +3521,181 @@ mod tests {
     }
 
     #[test]
+    fn regression_remote_catalog_sync_never_purges_signed_tombstone() {
+        let (_dir, db) = make_db();
+
+        let peer_a_key = iroh::SecretKey::generate();
+        let peer_a_id = peer_a_key.public().to_string();
+        let peer_b_key = iroh::SecretKey::generate();
+        let peer_b_id = peer_b_key.public().to_string();
+
+        let hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        // Peer A owns the file and issues a cryptographically signed deletion tombstone.
+        upsert_blob(&db, hash, Some("peer_a_notes.pdf"), 4096, false, Some(&peer_a_id)).unwrap();
+        let tombstone_a = DeletionTombstone::create_signed(
+            hash.to_string(),
+            peer_a_id.clone(),
+            now_unix(),
+            &peer_a_key,
+        );
+        assert!(record_deletion_tombstone(&db, &tombstone_a).unwrap());
+        assert!(get_blob(&db, hash).unwrap().is_none());
+
+        // 1. Peer B attempts to hijack/resurrect via single-record FileAdded (upsert_remote_catalog_blob)
+        upsert_remote_catalog_blob(
+            &db,
+            hash,
+            Some("hijacked_by_b.pdf"),
+            4096,
+            Some(&peer_b_id),
+            Some(&peer_b_id),
+        )
+        .unwrap();
+
+        let stored_after_single = get_tombstone(&db, hash)
+            .unwrap()
+            .expect("Peer A's signed tombstone must remain in deleted_blobs");
+        assert_eq!(stored_after_single.owner_node_id, peer_a_id);
+        assert_eq!(stored_after_single.signature, tombstone_a.signature);
+        assert!(list_all_blobs(&db).unwrap().is_empty(), "local_blobs must remain empty");
+        assert!(get_blob(&db, hash).unwrap().is_none());
+        assert!(
+            !is_blob_authorized_for_serving(&db, hash).unwrap(),
+            "Tombstoned blob must not be authorized for serving"
+        );
+
+        // 2. Peer B attempts to hijack/resurrect via CatalogDump / CompactCatalogDump (ingest_remote_catalog_batch)
+        let batch_record = BlobRecord {
+            hash: hash.to_string(),
+            name: Some("hijacked_batch_b.pdf".to_string()),
+            size_bytes: 4096,
+            owner_node_id: Some(peer_b_id.clone()),
+            is_cached: true,
+            ..Default::default()
+        };
+        ingest_remote_catalog_batch(&db, vec![batch_record], Some(&peer_b_id)).unwrap();
+
+        let stored_after_batch = get_tombstone(&db, hash)
+            .unwrap()
+            .expect("Peer A's signed tombstone must remain in deleted_blobs after batch sync");
+        assert_eq!(stored_after_batch.owner_node_id, peer_a_id);
+        assert_eq!(stored_after_batch.signature, tombstone_a.signature);
+        assert!(list_all_blobs(&db).unwrap().is_empty(), "local_blobs must remain empty after batch sync");
+        assert!(get_blob(&db, hash).unwrap().is_none());
+        assert!(
+            !is_blob_authorized_for_serving(&db, hash).unwrap(),
+            "Tombstoned blob must not be authorized for serving after batch sync"
+        );
+    }
+
+    #[test]
+    fn regression_remote_tombstone_for_unknown_hash_rejected_to_prevent_preemptive_censorship() {
+        let (_dir, db) = make_db();
+
+        let attacker_key = iroh::SecretKey::generate();
+        let attacker_id = attacker_key.public().to_string();
+        let owner_key = iroh::SecretKey::generate();
+        let owner_id = owner_key.public().to_string();
+
+        let hash_single = "7777777777777777777777777777777777777777777777777777777777777777";
+        let hash_batch = "8888888888888888888888888888888888888888888888888888888888888888";
+
+        let preemptive_single = DeletionTombstone::create_signed(
+            hash_single.to_string(),
+            attacker_id.clone(),
+            now_unix(),
+            &attacker_key,
+        );
+        assert!(
+            !record_deletion_tombstone(&db, &preemptive_single).unwrap(),
+            "Remote tombstone for unknown hash must be rejected"
+        );
+        assert!(!is_blob_tombstoned(&db, hash_single).unwrap());
+
+        let preemptive_batch = DeletionTombstone::create_signed(
+            hash_batch.to_string(),
+            attacker_id.clone(),
+            now_unix(),
+            &attacker_key,
+        );
+        let accepted = ingest_remote_tombstones_batch(&db, vec![preemptive_batch.clone()]).unwrap();
+        assert!(accepted.is_empty(), "Batch remote tombstone for unknown hash must be rejected");
+        assert!(!is_blob_tombstoned(&db, hash_batch).unwrap());
+
+        // Legitimate owner can still publish both hashes afterward.
+        upsert_remote_catalog_blob(
+            &db,
+            hash_single,
+            Some("legit_single.pdf"),
+            1024,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        upsert_remote_catalog_blob(
+            &db,
+            hash_batch,
+            Some("legit_batch.pdf"),
+            2048,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        let single_blob = get_blob(&db, hash_single)
+            .unwrap()
+            .expect("Synced single hash must exist in local_blobs catalog map");
+        let batch_blob = get_blob(&db, hash_batch)
+            .unwrap()
+            .expect("Synced batch hash must exist in local_blobs catalog map");
+        assert_eq!(single_blob.seed_count, 0, "Zero-seeder synced file must remain in catalog map");
+        assert_eq!(batch_blob.seed_count, 0, "Zero-seeder synced file must remain in catalog map");
+        assert!(!single_blob.is_cached, "Uncached synced file must remain in catalog map");
+        assert!(!batch_blob.is_cached, "Uncached synced file must remain in catalog map");
+
+        // Non-owner tombstones for synced entries must still be rejected.
+        assert!(
+            !record_deletion_tombstone(&db, &preemptive_single).unwrap(),
+            "Non-owner tombstone for synced catalog entry must be rejected"
+        );
+        let rejected_batch = ingest_remote_tombstones_batch(&db, vec![preemptive_batch]).unwrap();
+        assert!(
+            rejected_batch.is_empty(),
+            "Non-owner batch tombstone for synced catalog entry must be rejected"
+        );
+
+        // Legitimate owner tombstones for uncached, zero-seeder synced entries must be accepted.
+        let owner_tombstone_single = DeletionTombstone::create_signed(
+            hash_single.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_key,
+        );
+        assert!(
+            record_deletion_tombstone(&db, &owner_tombstone_single).unwrap(),
+            "Owner tombstone for synced zero-seeder catalog entry must be accepted"
+        );
+        assert!(is_blob_tombstoned(&db, hash_single).unwrap());
+        assert!(get_blob(&db, hash_single).unwrap().is_none());
+
+        let owner_tombstone_batch = DeletionTombstone::create_signed(
+            hash_batch.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_key,
+        );
+        let accepted_owner =
+            ingest_remote_tombstones_batch(&db, vec![owner_tombstone_batch]).unwrap();
+        assert_eq!(
+            accepted_owner,
+            vec![hash_batch.to_string()],
+            "Owner batch tombstone for synced zero-seeder catalog entry must be accepted"
+        );
+        assert!(is_blob_tombstoned(&db, hash_batch).unwrap());
+        assert!(get_blob(&db, hash_batch).unwrap().is_none());
+    }
+
+    #[test]
     fn test_block_and_unblock_blob() {
         let (_dir, db) = make_db();
         let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -4709,10 +4877,12 @@ mod tests {
         );
         for i in 0..200usize {
             let h = format!("b{:063x}", i);
+            upsert_blob(&db, &h, Some(&format!("cap_{i}.pdf")), 1024, false, Some(&attacker_id)).unwrap();
             let t = DeletionTombstone::create_signed(h, attacker_id.clone(), now, &attacker_sk);
             assert!(record_deletion_tombstone(&db, &t).unwrap());
         }
         let h_201 = format!("b{:063x}", 201);
+        upsert_blob(&db, &h_201, Some("cap_201.pdf"), 1024, false, Some(&attacker_id)).unwrap();
         let t_201 = DeletionTombstone::create_signed(h_201, attacker_id.clone(), now, &attacker_sk);
         assert!(
             !record_deletion_tombstone(&db, &t_201).unwrap(),

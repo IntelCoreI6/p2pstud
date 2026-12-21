@@ -552,7 +552,7 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&r.hash) {
                     return Ok(None);
                 }
-                // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
+                // SECURITY: Remote catalog upserts never purge signed deletion tombstones.
                 // SECURITY (AUDIT-29): Bind FileAdded owner_node_id to authenticated sender_peer_id
                 // so a peer cannot spoof another user's identity on first insert.
                 let effective_owner_owned =
@@ -3413,7 +3413,7 @@ mod tests {
             1_700_000_000,
             &secret_b,
         );
-        assert!(crate::storage::blob_tracker::record_deletion_tombstone(&db_b, &tombstone).unwrap());
+        assert!(crate::storage::blob_tracker::record_deletion_tombstone_local(&db_b, &tombstone).unwrap());
 
         let sync_alpn = get_sync_alpn(&db_a);
         let handler_a = Arc::new(CatalogSyncHandler::new(

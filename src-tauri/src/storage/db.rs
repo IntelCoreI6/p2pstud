@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 const ONBOARDING_COMPLETE_KEY: &str = "onboarding_complete";
 const ONBOARDING_COMPLETE_FILE: &str = "onboarding_complete.txt";
 
+/// Default campus Wi-Fi SSIDs pre-seeded with the `campus` stealth profile.
+pub(crate) const DEFAULT_CAMPUS_SSIDS: &[&str] = &[
+    "eduroam",
+    "eduroam-2.4",
+    "campusroam",
+    "campusroam-2.4",
+];
+
 /// Information about a network database instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkDatabaseInfo {
@@ -273,7 +281,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_local_blobs_written_at
         ON local_blobs(written_at);
     "#,
-    // Migration 0024 — Track owner_node_id on virtual_folders for remote ownership & per-peer quotas
+    // Migration 0024 — Seed 2.4 GHz campus SSIDs (eduroam-2.4, campusroam-2.4) as campus stealth rules
+    r#"
+    INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+        VALUES ('eduroam-2.4', 'campus', unixepoch());
+    INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+        VALUES ('campusroam-2.4', 'campus', unixepoch());
+    "#,
+    // Migration 0025 — Track owner_node_id on virtual_folders for remote ownership & per-peer quotas
     r#"
     ALTER TABLE virtual_folders ADD COLUMN owner_node_id TEXT;
     CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner
@@ -291,7 +306,7 @@ fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
         for (i, sql) in pending.iter().enumerate() {
             let migration_num = current_ver + i + 1;
             tracing::info!("Running DB migration {}", migration_num);
-            if migration_num == 24 {
+            if migration_num == 25 {
                 let has_owner_col: bool = conn
                     .prepare("PRAGMA table_info(virtual_folders)")?
                     .query_map([], |r| r.get::<_, String>(1))?
@@ -1175,16 +1190,13 @@ impl Database {
 
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM network_ssid_rules", [])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
-             VALUES ('eduroam', 'campus', unixepoch())",
-            [],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
-             VALUES ('campusroam', 'campus', unixepoch())",
-            [],
-        )?;
+        for ssid in DEFAULT_CAMPUS_SSIDS {
+            tx.execute(
+                "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+                 VALUES (?1, 'campus', unixepoch())",
+                params![ssid],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1804,15 +1816,14 @@ mod tests {
         )
         .unwrap();
 
-        // Run all remaining migrations (2..=24)
+        // Run all remaining migrations (2..=latest)
         apply_migrations_to_conn(&conn).unwrap();
 
-        // Verify final user_version == 24
+        // Verify final user_version matches MIGRATIONS.len()
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
-        assert_eq!(version, 24);
 
         // Verify preserved row + written_at (M0009) and catalog_first_seen_at (M0012) backfills
         let (size, last_acc, pinned, written_at, catalog_first_seen_at): (i64, i64, i64, Option<i64>, Option<i64>) = conn
@@ -1896,7 +1907,7 @@ mod tests {
         )
         .unwrap();
 
-        // Apply migrations 15..=23
+        // Apply migrations 15..=latest
         apply_migrations_to_conn(&conn).unwrap();
 
         let version: i64 = conn
@@ -2395,5 +2406,113 @@ mod tests {
             Some("true")
         );
         assert!(dir.path().join(ONBOARDING_COMPLETE_FILE).exists());
+    }
+
+    #[test]
+    fn test_migration_0024_seeds_campus_2_4_ssids_on_fresh_upgrade_and_clear() {
+        // 1. Fresh DB seeds all four default campus SSIDs
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("fresh.db")).unwrap();
+        {
+            let conn = db.lock();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, MIGRATIONS.len() as i64);
+
+            for ssid in DEFAULT_CAMPUS_SSIDS {
+                let profile: String = conn
+                    .query_row(
+                        "SELECT profile FROM network_ssid_rules WHERE ssid = ?1",
+                        params![ssid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(profile, "campus", "Expected {ssid} seeded as campus");
+            }
+        }
+
+        // 2. clear_network_ssid_rules removes custom rules and restores all four defaults
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO network_ssid_rules(ssid, profile, added_at) VALUES ('HomeWiFi', 'trusted', unixepoch())",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM network_ssid_rules WHERE ssid = 'campusroam-2.4'",
+                [],
+            )
+            .unwrap();
+        }
+        db.clear_network_ssid_rules().unwrap();
+        {
+            let conn = db.lock();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM network_ssid_rules", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, DEFAULT_CAMPUS_SSIDS.len() as i64);
+
+            for ssid in DEFAULT_CAMPUS_SSIDS {
+                let profile: String = conn
+                    .query_row(
+                        "SELECT profile FROM network_ssid_rules WHERE ssid = ?1",
+                        params![ssid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    profile, "campus",
+                    "Expected {ssid} restored as campus after clear_network_ssid_rules"
+                );
+            }
+        }
+
+        // 3. Incremental upgrade from user_version = 23 seeds missing 2.4 GHz rules and
+        //    preserves any existing custom rule via INSERT OR IGNORE
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..23] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 23;").unwrap();
+
+        // Simulate a user who already customized eduroam-2.4 before upgrading
+        conn.execute(
+            "INSERT INTO network_ssid_rules(ssid, profile, added_at)
+             VALUES ('eduroam-2.4', 'trusted', 1700000000)",
+            [],
+        )
+        .unwrap();
+
+        apply_migrations_to_conn(&conn).unwrap();
+        // Re-running is idempotent
+        apply_migrations_to_conn(&conn).unwrap();
+
+        let upgraded_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(upgraded_version, MIGRATIONS.len() as i64);
+
+        let eduroam_24_profile: String = conn
+            .query_row(
+                "SELECT profile FROM network_ssid_rules WHERE ssid = 'eduroam-2.4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            eduroam_24_profile, "trusted",
+            "Migration 0024 must preserve pre-existing custom rule via INSERT OR IGNORE"
+        );
+
+        let campusroam_24_profile: String = conn
+            .query_row(
+                "SELECT profile FROM network_ssid_rules WHERE ssid = 'campusroam-2.4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(campusroam_24_profile, "campus");
     }
 }
