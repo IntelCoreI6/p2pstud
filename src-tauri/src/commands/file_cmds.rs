@@ -563,6 +563,7 @@ pub async fn save_note(
     content: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let hash = hash.to_ascii_lowercase();
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
     let size_bytes = content.len() as u64;
@@ -675,6 +676,7 @@ pub async fn delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for deletion", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
@@ -729,6 +731,7 @@ pub async fn vote_delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let _blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for delete vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
@@ -758,6 +761,7 @@ pub async fn unvote_delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     let votes = remove_delete_vote(&state.db, &hash, &my_node_id)
@@ -783,6 +787,7 @@ pub async fn vote_keep_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let _blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for keep vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
@@ -812,6 +817,7 @@ pub async fn unvote_keep_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     let votes = remove_keep_vote(&state.db, &hash, &my_node_id)
@@ -834,6 +840,7 @@ pub async fn unvote_keep_file(
 /// PREVENTED if the local node is the only active seed in the swarm to avoid irrecoverable data loss.
 #[tauri::command]
 pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     // User requirement: "don't allow removing from disc if you're the only active seed"
@@ -871,6 +878,7 @@ pub async fn move_file(
     new_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let clean_path = crate::storage::path_utils::sanitize_virtual_path(&new_path)
         .map_err(|e| format!("Invalid destination path: {e}"))?;
 
@@ -2511,6 +2519,7 @@ pub async fn batch_delete_files(
     let store = resolve_local_store(&state).await;
 
     for hash in hashes {
+        let hash = hash.to_ascii_lowercase();
         let is_owner = match get_blob(&state.db, &hash) {
             Ok(Some(r)) => r
                 .owner_node_id
@@ -2530,7 +2539,10 @@ pub async fn batch_delete_files(
                 &net_domain,
                 &secret_key,
             );
-            if crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone).is_ok() {
+            if matches!(
+                crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone),
+                Ok(true)
+            ) {
                 if let Some(store) = store.as_ref() {
                     let _ = store.tags().delete(hash.as_bytes()).await;
                 }
@@ -2576,6 +2588,7 @@ pub async fn batch_move_files(
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     for hash in hashes {
+        let hash = hash.to_ascii_lowercase();
         if let Ok(Some(blob)) = get_blob(&state.db, &hash) {
             // SECURITY (TRACK-6): Only allow owner to move files (fail-closed on NULL owner).
             let is_owner = blob
@@ -2621,6 +2634,7 @@ pub async fn rate_file(
     rating: i8,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let engine = state
         .snapshot_engine()
         .await
@@ -2660,6 +2674,7 @@ pub async fn report_dangerous(
     reason: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::storage::blob_tracker::QuarantineStatus, String> {
+    let hash = hash.to_ascii_lowercase();
     let engine = state
         .snapshot_engine()
         .await

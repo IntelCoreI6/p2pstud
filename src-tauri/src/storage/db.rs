@@ -362,7 +362,9 @@ const MIGRATIONS: &[&str] = &[
 
     DROP TABLE _mig25_blocked_blobs;
 
-    -- 3. deleted_blobs: deduplicate case variants, keeping the newest atomic tombstone tuple.
+    -- 3. deleted_blobs: deduplicate case variants, preferring an existing lowercase row
+    -- (whose Ed25519 signature was computed over the canonical lowercase hash) before
+    -- falling back to the newest uppercase row.
     CREATE TEMP TABLE _mig25_deleted_blobs AS
     SELECT hash, owner_node_id, deleted_at, signature
     FROM (
@@ -373,7 +375,7 @@ const MIGRATIONS: &[&str] = &[
             signature,
             ROW_NUMBER() OVER (
                 PARTITION BY LOWER(hash)
-                ORDER BY deleted_at DESC, CASE WHEN hash = LOWER(hash) THEN 0 ELSE 1 END ASC
+                ORDER BY CASE WHEN hash = LOWER(hash) THEN 0 ELSE 1 END ASC, deleted_at DESC
             ) AS rn
         FROM deleted_blobs
         WHERE LOWER(hash) IN (SELECT DISTINCT LOWER(hash) FROM deleted_blobs WHERE hash != LOWER(hash))
@@ -2887,7 +2889,7 @@ mod tests {
             .unwrap();
         assert_eq!(h2_blocked, 1);
 
-        // Verify deleted_blobs kept newest atomic tuple
+        // Verify deleted_blobs preserved the existing lowercase-signed tuple over the uppercase variant
         let (del_at, sig): (i64, String) = conn
             .query_row(
                 "SELECT deleted_at, signature FROM deleted_blobs WHERE hash = ?1",
@@ -2895,7 +2897,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(del_at, 200);
-        assert_eq!(sig, "sig_new");
+        assert_eq!(del_at, 100);
+        assert_eq!(sig, "sig_old");
     }
 }
