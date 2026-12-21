@@ -384,7 +384,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
 
       render(<App />);
 
-      const settingsBtn = await screen.findByRole('button', { name: /Cache & Quota/i });
+      const settingsBtn = await screen.findByRole('button', { name: /^Settings$/i });
       await user.click(settingsBtn);
 
       const rerunBtn = await screen.findByRole('button', { name: /Re-run Onboarding/i });

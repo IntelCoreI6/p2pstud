@@ -363,7 +363,7 @@ describe('Migrated Views Accessibility Verification', () => {
     expect(bar).toHaveAttribute('aria-valuenow', '40');
   });
 
-  it('BandwidthSettings keeps polite live region mounted and announces save confirmation', async () => {
+  it('BandwidthSettings keeps polite live region mounted and announces auto-save confirmation', async () => {
     const user = userEvent.setup();
     mockedInvoke.mockImplementation(async (cmd) => {
       if (cmd === 'get_app_settings') {
@@ -377,9 +377,9 @@ describe('Migrated Views Accessibility Verification', () => {
     expect(liveRegion).toHaveAttribute('aria-live', 'polite');
     expect(liveRegion).toHaveTextContent('');
 
-    await user.click(screen.getByRole('button', { name: /Save Bandwidth & Battery Settings/i }));
+    await user.selectOptions(screen.getByRole('combobox'), '1mb');
     await waitFor(() => {
-      expect(liveRegion).toHaveTextContent(/Settings saved successfully!/i);
+      expect(liveRegion).toHaveTextContent(/Saved/i);
     });
   });
 
@@ -404,14 +404,14 @@ describe('Migrated Views Accessibility Verification', () => {
     });
   });
 
-  it('NetworkSettings supports keyboard arrow navigation on sub-tabs, aria-expanded on Connection Doctor, and aria-pressed on override buttons', async () => {
+  it('NetworkSettings exposes aria-expanded on Connection Doctor, aria-pressed on override buttons, and renders all cards without nested tabs', async () => {
     const user = userEvent.setup();
     mockedInvoke.mockImplementation(async (cmd) => {
       if (cmd === 'get_network_profile') {
         return { profile: 'campus', ssid: 'eduroam', lecture_throttle_active: false, override_active: 'auto' };
       }
-      if (cmd === 'get_ssid_rules') return [];
-      if (cmd === 'get_connected_peers') return [];
+      if (cmd === 'list_ssid_rules') return [];
+      if (cmd === 'list_peers') return [];
       if (cmd === 'get_app_settings') return { network_secret: '', relay_url: '' };
       if (cmd === 'list_network_databases') return [];
       if (cmd === 'get_node_id') return 'abcd'.repeat(16);
@@ -437,19 +437,9 @@ describe('Migrated Views Accessibility Verification', () => {
     expect(stealthBtn).toHaveAttribute('aria-pressed', 'false');
     expect(trustedBtn).toHaveAttribute('aria-pressed', 'false');
 
-    // Sub-tabs with arrow-key navigation
-    const tablist = screen.getByRole('tablist', { name: /Network settings sections/i });
-    const overviewTab = within(tablist).getByRole('tab', { name: /Overview & Campus/i });
-    const peersTab = within(tablist).getByRole('tab', { name: /Peers & Identity/i });
-    expect(overviewTab).toHaveAttribute('aria-selected', 'true');
-    expect(peersTab).toHaveAttribute('aria-selected', 'false');
-
-    overviewTab.focus();
-    await user.keyboard('{ArrowRight}');
-    expect(peersTab).toHaveFocus();
-    expect(peersTab).toHaveAttribute('aria-selected', 'true');
-    expect(overviewTab).toHaveAttribute('aria-selected', 'false');
-    expect(screen.getByRole('tabpanel')).toHaveTextContent(/Your Swarm Identity/i);
+    // Zero nested sub-tabs; Swarm Identity is directly accessible
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(screen.getByText(/Your Swarm Identity/i)).toBeInTheDocument();
   });
 
   it('BackupSettings exposes ProgressBar for update downloads and StatusBanner for update/backup feedback', async () => {
@@ -570,24 +560,22 @@ describe('Migrated Views Accessibility Verification', () => {
     fireEvent.click(docsFilter);
     expect(docsFilter).toHaveAttribute('aria-pressed', 'true');
 
-    // Open Settings and test keyboard arrow navigation on Tabs
+    // Open Settings and verify sticky section rail with aria-current
     await user.click(settingsToggle);
     expect(screen.getByRole('button', { name: /Return to Files Explorer/i })).toHaveAttribute(
       'aria-pressed',
       'true'
     );
 
-    const settingsTablist = screen.getByRole('tablist', { name: /Application settings sections/i });
-    const cacheTab = within(settingsTablist).getByRole('tab', { name: /Cache & Quota/i });
-    const bandwidthTab = within(settingsTablist).getByRole('tab', { name: /Bandwidth & Battery/i });
-    expect(cacheTab).toHaveAttribute('aria-selected', 'true');
-    expect(bandwidthTab).toHaveAttribute('aria-selected', 'false');
+    const railNav = screen.getByRole('navigation', { name: /Settings sections/i });
+    const storageBtn = within(railNav).getByRole('button', { name: /Storage & Cache/i });
+    const bandwidthBtn = within(railNav).getByRole('button', { name: /Bandwidth & Battery/i });
+    expect(storageBtn).toHaveAttribute('aria-current', 'location');
+    expect(bandwidthBtn).not.toHaveAttribute('aria-current');
 
-    cacheTab.focus();
-    await user.keyboard('{ArrowRight}');
-    expect(bandwidthTab).toHaveFocus();
-    expect(bandwidthTab).toHaveAttribute('aria-selected', 'true');
-    expect(cacheTab).toHaveAttribute('aria-selected', 'false');
+    await user.click(bandwidthBtn);
+    expect(bandwidthBtn).toHaveAttribute('aria-current', 'location');
+    expect(storageBtn).not.toHaveAttribute('aria-current');
     expect(await screen.findByText('Live Swarm Bandwidth')).toBeInTheDocument();
   });
 });

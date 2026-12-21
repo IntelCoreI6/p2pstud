@@ -8,14 +8,10 @@ import {
   Upload,
   FileArchive,
   Wifi,
-  HardDrive,
   Sparkles,
   AlertTriangle,
   X,
   Power,
-  Gauge,
-  Network,
-  DatabaseBackup,
   Plus,
   Trash2,
   Filter,
@@ -42,16 +38,14 @@ import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
 import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
-import { CacheSlider } from './components/Settings/CacheSlider';
-import { BandwidthSettings } from './components/Settings/BandwidthSettings';
-import { NetworkSettings } from './components/Settings/NetworkSettings';
-import { BackupSettings } from './components/Settings/BackupSettings';
+import { SettingsWorkbench } from './components/Settings/SettingsWorkbench';
+import type { SettingsSectionId } from './components/Settings/settingsRegistry';
 import { UploadQueueDrawer } from './components/Explorer/UploadQueueDrawer';
 import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
 import { OfflineBanner } from './components/OfflineBanner';
 import { SoleSeedBanner } from './components/SoleSeedBanner';
-import { FormField, IconButton, ProgressBar, StatusBanner, Tabs } from './components/ui';
+import { FormField, IconButton, ProgressBar, StatusBanner } from './components/ui';
 import { ImportingBanner } from './components/ImportingBanner';
 import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
@@ -138,7 +132,13 @@ export default function App() {
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [currentView, setCurrentView] = useState<'explorer' | 'pdf' | 'markdown' | 'settings'>('explorer');
-  const [settingsTab, setSettingsTab] = useState<'cache' | 'bandwidth' | 'network' | 'backup'>('cache');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('storage-cache');
+  const [settingsSectionNonce, setSettingsSectionNonce] = useState<number>(0);
+  const openSettingsSection = useCallback((section: SettingsSectionId) => {
+    setCurrentView('settings');
+    setSettingsSection(section);
+    setSettingsSectionNonce((n) => n + 1);
+  }, []);
   const [searchQuery, setSearchQuery] = useState('');
   const [showAllFavorites, setShowAllFavorites] = useState(false);
   const [activeFilterId, setActiveFilterId] = useState<string | null>(null);
@@ -2070,73 +2070,21 @@ export default function App() {
                 </span>
                 <div className="mt-1.5 space-y-0.5">
                   <button
+                    type="button"
+                    aria-current={currentView === 'settings' ? 'page' : undefined}
                     onClick={() => {
-                      setCurrentView('settings');
-                      setSettingsTab('cache');
+                      openSettingsSection('storage-cache');
                       closeNavDrawer(true);
                     }}
-                    className={`w-full flex items-center justify-between px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
-                      currentView === 'settings' && settingsTab === 'cache'
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs rounded-lg transition-colors cursor-pointer select-none ${
+                      currentView === 'settings'
                         ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
                         : 'text-gray-600 hover:bg-gray-100'
                     }`}
-                    title="Configure cache limits and eviction rules"
+                    title="Configure cache, bandwidth, network, workspaces, and backups"
                   >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <HardDrive className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                      <span className="truncate">Cache & Quota</span>
-                    </span>
-                    <span className="text-[10px] font-bold text-status-info bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
-                      {stats ? `${Math.round(stats.quota_bytes / (1024 * 1024 * 1024))}GB` : '5GB'}
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setCurrentView('settings');
-                      setSettingsTab('bandwidth');
-                      closeNavDrawer(true);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
-                      currentView === 'settings' && settingsTab === 'bandwidth'
-                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                        : 'text-gray-600 hover:bg-gray-100'
-                    }`}
-                    title="Configure download/upload caps and battery eco mode"
-                  >
-                    <Gauge className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                    <span className="truncate">Bandwidth & Battery</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setCurrentView('settings');
-                      setSettingsTab('network');
-                      closeNavDrawer(true);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
-                      currentView === 'settings' && settingsTab === 'network'
-                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                        : 'text-gray-600 hover:bg-gray-100'
-                    }`}
-                    title="Manage Wi-Fi network stealth and swarm peers"
-                  >
-                    <Wifi className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                    <span className="truncate">Network & Stealth</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setCurrentView('settings');
-                      setSettingsTab('backup');
-                      closeNavDrawer(true);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
-                      currentView === 'settings' && settingsTab === 'backup'
-                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                        : 'text-gray-600 hover:bg-gray-100'
-                    }`}
-                    title="Snapshot backups, restore, and update manager"
-                  >
-                    <DatabaseBackup className="w-3.5 h-3.5 text-purple-500 shrink-0" />
-                    <span className="truncate">Backups & Updates</span>
+                    <Settings className={`w-4 h-4 shrink-0 ${currentView === 'settings' ? 'text-blue-600' : 'text-fg-icon'}`} />
+                    <span className="truncate">Settings</span>
                   </button>
                 </div>
               </div>
@@ -2197,10 +2145,7 @@ export default function App() {
             relayConnected={relayConnected}
             disconnectReason={disconnectReason}
             relayUrl={relayUrl}
-            onOpenSettings={() => {
-              setCurrentView('settings');
-              setSettingsTab('network');
-            }}
+            onOpenSettings={() => openSettingsSection('network-peers')}
           />
           <ImportingBanner progress={importProgress} onDismiss={() => setImportProgress(null)} />
 
@@ -2365,93 +2310,14 @@ export default function App() {
           )}
 
           {currentView === 'settings' && (
-            <div className="flex-1 p-4 sm:p-8 bg-gray-50 overflow-y-auto">
-              <div className="max-w-3xl mx-auto space-y-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-xl font-bold text-gray-900">Application Settings</h2>
-                    <p className="text-xs text-gray-500">Configure cache, stealth network rules, diagnostics, and backups.</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setShowOnboardingModal(true)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition shadow-sm"
-                      title="Run the initial setup wizard again"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
-                      Re-run Onboarding
-                    </button>
-                    <button
-                      onClick={() => setCurrentView('explorer')}
-                      className="text-xs text-blue-600 hover:underline font-semibold"
-                    >
-                      ← Back to Files
-                    </button>
-                  </div>
-                </div>
-
-                {/* Settings Navigation Tabs */}
-                <Tabs
-                  tabs={
-                    [
-                      { id: 'cache', label: 'Cache & Quota' },
-                      { id: 'bandwidth', label: 'Bandwidth & Battery' },
-                      { id: 'network', label: 'Network & Swarm' },
-                      { id: 'backup', label: 'Backup & Updates' },
-                    ] as const
-                  }
-                  activeTab={settingsTab}
-                  onChange={setSettingsTab}
-                  ariaLabel="Application settings sections"
-                  className="space-y-6"
-                  listClassName="grid grid-cols-2 lg:grid-cols-4 gap-2"
-                  tabClassName={(active) =>
-                    `text-left p-3 rounded-xl border transition cursor-pointer ${
-                      active
-                        ? 'bg-blue-50 border-blue-300 ring-1 ring-blue-200'
-                        : 'bg-white border-gray-200 hover:border-gray-300 hover:bg-gray-50'
-                    }`
-                  }
-                  renderTab={(tab, active) => {
-                    const meta = {
-                      cache: { icon: HardDrive, desc: 'Disk usage, quotas and eviction' },
-                      bandwidth: { icon: Gauge, desc: 'Speed caps and power behaviour' },
-                      network: { icon: Network, desc: 'Wi-Fi profile, peers and relay' },
-                      backup: { icon: DatabaseBackup, desc: 'Export, restore and app updates' },
-                    }[tab.id];
-                    const Icon = meta.icon;
-                    return (
-                      <>
-                        <span className={`flex items-center gap-1.5 text-xs font-bold ${active ? 'text-blue-700' : 'text-gray-800'}`}>
-                          <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-fg-icon'}`} />
-                          {tab.label}
-                        </span>
-                        <span className="block mt-0.5 text-[10px] leading-snug text-fg-muted">
-                          {meta.desc}
-                        </span>
-                      </>
-                    );
-                  }}
-                >
-                  {settingsTab === 'cache' && (
-                    <CacheSlider stats={stats} onStatsUpdated={refetchStats} />
-                  )}
-
-                  {settingsTab === 'bandwidth' && (
-                    <BandwidthSettings stats={stats} onStatsUpdated={refetchStats} />
-                  )}
-
-                  {settingsTab === 'network' && (
-                    <NetworkSettings />
-                  )}
-
-                  {settingsTab === 'backup' && (
-                    <BackupSettings />
-                  )}
-                </Tabs>
-              </div>
-            </div>
+            <SettingsWorkbench
+              stats={stats}
+              onStatsUpdated={refetchStats}
+              onBackToFiles={() => setCurrentView('explorer')}
+              onRerunOnboarding={() => setShowOnboardingModal(true)}
+              targetSection={settingsSection}
+              targetSectionNonce={settingsSectionNonce}
+            />
           )}
         </main>
       </div>
@@ -2468,18 +2334,9 @@ export default function App() {
         stats={stats} 
         networkProfile={networkProfile}
         importProgress={importProgress}
-        onOpenSettings={() => {
-          setCurrentView('settings');
-          setSettingsTab('cache');
-        }}
-        onOpenNetworkSettings={() => {
-          setCurrentView('settings');
-          setSettingsTab('network');
-        }}
-        onOpenBandwidthSettings={() => {
-          setCurrentView('settings');
-          setSettingsTab('bandwidth');
-        }}
+        onOpenSettings={() => openSettingsSection('storage-cache')}
+        onOpenNetworkSettings={() => openSettingsSection('network-peers')}
+        onOpenBandwidthSettings={() => openSettingsSection('bandwidth-battery')}
       />
 
       {/* ZIP Archive Import Security & Extraction Warning Modal */}

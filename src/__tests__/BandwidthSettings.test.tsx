@@ -95,7 +95,7 @@ describe('BandwidthSettings workflows', () => {
     });
   });
 
-  it('saves bandwidth_cap, battery_mode, and warn_metered and clears the success toast after 3s', async () => {
+  it('auto-saves bandwidth_cap, battery_mode, and warn_metered without a submit button and clears Saved pill after timeout', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 
@@ -105,47 +105,82 @@ describe('BandwidthSettings workflows', () => {
       expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('1mb');
     });
 
+    expect(screen.queryByRole('button', { name: /Save Bandwidth & Battery Settings/i })).not.toBeInTheDocument();
+
     await user.selectOptions(screen.getByRole('combobox'), '2mb');
-    await user.click(screen.getByDisplayValue('normal'));
-    await user.click(screen.getByLabelText(/Warn on Mobile Hotspots/i));
-
-    await user.click(screen.getByRole('button', { name: /Save Bandwidth & Battery Settings/i }));
-
     await waitFor(() => {
-      expect(screen.getByText(/Settings saved successfully!/i)).toBeInTheDocument();
+      expect(harness.state.settings.bandwidth_cap).toBe('2mb');
+      expect(screen.getByText(/^Saved$/i)).toBeInTheDocument();
     });
 
-    expect(harness.state.settings.bandwidth_cap).toBe('2mb');
-    expect(harness.state.settings.battery_mode).toBe('normal');
-    expect(harness.state.settings.warn_metered).toBe(true);
+    await user.click(screen.getByDisplayValue('normal'));
+    await waitFor(() => {
+      expect(harness.state.settings.battery_mode).toBe('normal');
+    });
+
+    await user.click(screen.getByLabelText(/Warn on Mobile Hotspots/i));
+    await waitFor(() => {
+      expect(harness.state.settings.warn_metered).toBe(true);
+      expect(screen.getByText(/^Saved$/i)).toBeInTheDocument();
+    });
 
     act(() => {
       vi.advanceTimersByTime(3000);
     });
 
-    expect(screen.queryByText(/Settings saved successfully!/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Saved$/i)).not.toBeInTheDocument();
   });
 
-  it('alerts the user when saving bandwidth settings fails', async () => {
+  it('shows inline error alert and rolls back local state when auto-saving battery mode fails', async () => {
     const user = userEvent.setup();
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     harness.failNext('set_battery_mode', 'Battery daemon unavailable');
 
     render(<BandwidthSettings />);
 
     await waitFor(() => {
-      expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('1mb');
+      expect(screen.getByDisplayValue('eco')).toBeChecked();
     });
 
-    await user.click(screen.getByRole('button', { name: /Save Bandwidth & Battery Settings/i }));
+    await user.click(screen.getByDisplayValue('normal'));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/Failed to save settings:.*Battery daemon unavailable/i)
-      );
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(/Battery daemon unavailable/i);
     });
 
-    expect(screen.queryByText(/Settings saved successfully!/i)).not.toBeInTheDocument();
+    // Local selection rolled back to previous committed value ('eco')
+    expect(screen.getByDisplayValue('eco')).toBeChecked();
+    expect(screen.getByDisplayValue('normal')).not.toBeChecked();
+  });
+
+  it('binds throughput status badge truthfully to stats (Live Monitoring, Seeking Peers, Offline)', async () => {
+    const baseStats: StorageStats = {
+      used_bytes: 1024,
+      quota_bytes: 1024 * 1024,
+      pinned_bytes: 0,
+      peer_count: 0,
+      full_mirror: false,
+      upload_bytes_per_sec: 0,
+      download_bytes_per_sec: 0,
+      is_online: false,
+      relay_connected: false,
+    };
+
+    const { rerender } = render(<BandwidthSettings stats={null} />);
+    expect(screen.getByText('Offline')).toBeInTheDocument();
+
+    rerender(<BandwidthSettings stats={{ ...baseStats, is_online: true, peer_count: 0, relay_connected: false }} />);
+    expect(screen.getByText('Seeking Peers')).toBeInTheDocument();
+
+    rerender(<BandwidthSettings stats={{ ...baseStats, is_online: true, peer_count: 2, relay_connected: false }} />);
+    expect(screen.getByText('Live Monitoring')).toBeInTheDocument();
+
+    rerender(<BandwidthSettings stats={{ ...baseStats, is_online: true, peer_count: 0, relay_connected: true }} />);
+    expect(screen.getByText('Live Monitoring')).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(harness.getCalls('get_app_settings')).toHaveLength(1);
+    });
   });
 });
