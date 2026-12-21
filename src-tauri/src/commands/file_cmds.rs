@@ -352,6 +352,7 @@ pub async fn block_file(
     reason: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     crate::storage::blob_tracker::block_blob(&state.db, &hash, reason.as_deref())
         .map_err(|e| sanitize_ipc_error("Block file", e))?;
 
@@ -381,13 +382,14 @@ pub async fn list_blocked_files_detailed(
 }
 
 fn check_read_file_access(db: &crate::storage::db::Database, hash: &str) -> Result<(), String> {
-    if crate::storage::blob_tracker::is_quarantined(db, hash).unwrap_or(false) {
+    let hash = hash.to_ascii_lowercase();
+    if crate::storage::blob_tracker::is_quarantined(db, &hash).unwrap_or(false) {
         return Err(
             "File is quarantined by community security consensus. Reading bytes is restricted."
                 .to_string(),
         );
     }
-    if crate::storage::blob_tracker::is_blob_blocked(db, hash).unwrap_or(false) {
+    if crate::storage::blob_tracker::is_blob_blocked(db, &hash).unwrap_or(false) {
         return Err("File is blocked by local security policy.".to_string());
     }
     Ok(())
@@ -440,6 +442,7 @@ pub(crate) async fn read_file_bytes_impl(
     state: &AppState,
     hash: String,
 ) -> Result<Vec<u8>, String> {
+    let hash = hash.to_ascii_lowercase();
     check_read_file_access(&state.db, &hash)?;
 
     if let Ok(Some(rec)) = get_blob(&state.db, &hash) {
@@ -566,6 +569,7 @@ pub async fn save_note(
     content: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let hash = hash.to_ascii_lowercase();
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
     let size_bytes = content.len() as u64;
@@ -678,6 +682,7 @@ pub async fn delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for deletion", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
@@ -732,6 +737,7 @@ pub async fn vote_delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let _blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for delete vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
@@ -761,6 +767,7 @@ pub async fn unvote_delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     let votes = remove_delete_vote(&state.db, &hash, &my_node_id)
@@ -786,6 +793,7 @@ pub async fn vote_keep_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let _blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for keep vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
@@ -815,6 +823,7 @@ pub async fn unvote_keep_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let hash = hash.to_ascii_lowercase();
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     let votes = remove_keep_vote(&state.db, &hash, &my_node_id)
@@ -837,6 +846,7 @@ pub async fn unvote_keep_file(
 /// PREVENTED if the local node is the only active seed in the swarm to avoid irrecoverable data loss.
 #[tauri::command]
 pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     // User requirement: "don't allow removing from disc if you're the only active seed"
@@ -874,6 +884,7 @@ pub async fn move_file(
     new_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let clean_path = crate::storage::path_utils::sanitize_virtual_path(&new_path)
         .map_err(|e| format!("Invalid destination path: {e}"))?;
 
@@ -940,6 +951,7 @@ pub(crate) async fn export_file_impl(
     dest_path: String,
     downloads_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let dest_path = dest_path.trim();
     if dest_path.is_empty() {
         return Err("Destination path is empty".to_string());
@@ -1158,6 +1170,8 @@ async fn fetch_blob_from_peers(
     hash: &str,
     parsed_hash: iroh_blobs::Hash,
 ) -> Result<(Vec<u8>, String), String> {
+    let hash = hash.to_ascii_lowercase();
+    let hash = hash.as_str();
     let engine = state.snapshot_engine().await.ok_or_else(|| {
         "File is not stored in local offline cache and the peer network is currently disconnected."
             .to_string()
@@ -1275,6 +1289,8 @@ async fn fetch_blob_from_peers(
 
 /// Load a blob from local storage, falling back to an on-demand swarm fetch.
 async fn load_or_fetch_blob_bytes(state: &AppState, hash: &str) -> Result<Vec<u8>, String> {
+    let hash = hash.to_ascii_lowercase();
+    let hash = hash.as_str();
     let _ = crate::storage::blob_tracker::touch_blob(&state.db, hash);
     let parsed_hash = hash
         .parse::<iroh_blobs::Hash>()
@@ -1392,6 +1408,7 @@ pub(crate) async fn download_file_to_downloads_impl(
     file_name: Option<String>,
     downloads_dir: &std::path::Path,
 ) -> Result<String, String> {
+    let hash = hash.to_ascii_lowercase();
     if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
         return Err("Security restriction: Downloading this file is blocked because it has been quarantined by community safety reports.".to_string());
     }
@@ -1658,6 +1675,7 @@ pub(crate) async fn open_file_with_default_app_impl(
     cache_dir: &std::path::Path,
     spawn_opener: bool,
 ) -> Result<String, String> {
+    let hash = hash.to_ascii_lowercase();
     if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
         return Err("Security restriction: Opening this file is blocked because it has been quarantined by community safety reports.".to_string());
     }
@@ -2532,6 +2550,7 @@ pub async fn batch_delete_files(
     let store = resolve_local_store(&state).await;
 
     for hash in hashes {
+        let hash = hash.to_ascii_lowercase();
         let is_owner = match get_blob(&state.db, &hash) {
             Ok(Some(r)) => r
                 .owner_node_id
@@ -2551,7 +2570,10 @@ pub async fn batch_delete_files(
                 &net_domain,
                 &secret_key,
             );
-            if crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone).is_ok() {
+            if matches!(
+                crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone),
+                Ok(true)
+            ) {
                 if let Some(store) = store.as_ref() {
                     let _ = store.tags().delete(hash.as_bytes()).await;
                 }
@@ -2602,6 +2624,7 @@ pub async fn batch_move_files(
     }
 
     for hash in hashes {
+        let hash = hash.to_ascii_lowercase();
         if let Ok(Some(blob)) = get_blob(&state.db, &hash) {
             // SECURITY (TRACK-6): Only allow owner to move files (fail-closed on NULL owner).
             let is_owner = blob
@@ -2647,6 +2670,7 @@ pub async fn rate_file(
     rating: i8,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let hash = hash.to_ascii_lowercase();
     let engine = state
         .snapshot_engine()
         .await
@@ -2686,6 +2710,7 @@ pub async fn report_dangerous(
     reason: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::storage::blob_tracker::QuarantineStatus, String> {
+    let hash = hash.to_ascii_lowercase();
     let engine = state
         .snapshot_engine()
         .await
@@ -3912,6 +3937,85 @@ mod tests {
 
         let err = read_magic_header_from_reader(&mut FailingReader).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn uppercase_hash_ipc_requests_respect_lowercase_quarantine_and_blocklist() {
+        let (state, dir) = AppState::new_for_test().await;
+        let downloads = dir.path().join("downloads");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        // 1. Quarantined lowercase blob must reject uppercase read, export, download, and open
+        let quar_lower = seed_test_blob(&state, Some("Course/quarantined.txt"), b"quarantined bytes").await;
+        let quar_upper = quar_lower.to_ascii_uppercase();
+        for _ in 0..5 {
+            let reporter = iroh::SecretKey::generate().public().to_string();
+            crate::storage::blob_tracker::report_dangerous(
+                &state.db,
+                &quar_lower,
+                &reporter,
+                Some("malware"),
+            )
+            .unwrap();
+        }
+        assert!(crate::storage::blob_tracker::is_quarantined(&state.db, &quar_lower).unwrap());
+
+        assert!(
+            read_file_bytes_impl(&state, quar_upper.clone())
+                .await
+                .unwrap_err()
+                .contains("quarantined")
+        );
+        assert!(
+            export_file_impl(&state, quar_upper.clone(), "out.txt".to_string(), Some(&downloads))
+                .await
+                .unwrap_err()
+                .contains("quarantined")
+        );
+        assert!(
+            download_file_to_downloads_impl(&state, quar_upper.clone(), Some("out.txt".to_string()), &downloads)
+                .await
+                .unwrap_err()
+                .contains("quarantined")
+        );
+        assert!(
+            open_file_with_default_app_impl(&state, quar_upper, None, &cache, false)
+                .await
+                .unwrap_err()
+                .contains("quarantined")
+        );
+
+        // 2. Locally blocked lowercase blob must reject uppercase read, export, download, and open
+        let blocked_lower = seed_test_blob(&state, Some("Course/blocked.txt"), b"blocked bytes").await;
+        let blocked_upper = blocked_lower.to_ascii_uppercase();
+        crate::storage::blob_tracker::block_blob(&state.db, &blocked_lower, Some("harmful")).unwrap();
+
+        assert!(
+            read_file_bytes_impl(&state, blocked_upper.clone())
+                .await
+                .unwrap_err()
+                .contains("blocked")
+        );
+        assert!(
+            export_file_impl(&state, blocked_upper.clone(), "out2.txt".to_string(), Some(&downloads))
+                .await
+                .unwrap_err()
+                .contains("blocked")
+        );
+        assert!(
+            download_file_to_downloads_impl(&state, blocked_upper.clone(), Some("out2.txt".to_string()), &downloads)
+                .await
+                .unwrap_err()
+                .contains("blocked")
+        );
+        assert!(
+            open_file_with_default_app_impl(&state, blocked_upper, None, &cache, false)
+                .await
+                .unwrap_err()
+                .contains("blocked")
+        );
     }
 
     #[tokio::test]
