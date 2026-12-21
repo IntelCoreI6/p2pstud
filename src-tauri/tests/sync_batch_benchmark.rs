@@ -43,10 +43,13 @@ fn seed_local_blobs(db: &Database, count: usize) {
 }
 
 fn build_catalog_dump(count: usize, sender_peer_id: &str) -> Vec<BlobRecord> {
+    let owners: Vec<String> = (0..5)
+        .map(|_| SecretKey::generate().public().to_string())
+        .collect();
     (0..count)
         .map(|i| {
             let hash = make_hex_hash(100_000 + i);
-            let owner = format!("remote_owner_{}", i % 5);
+            let owner = owners[i % owners.len()].clone();
             let delete_votes = if i % 4 == 0 {
                 vec![sender_peer_id.to_string()]
             } else {
@@ -166,7 +169,8 @@ fn migration_0021_creates_name_index_on_fresh_and_existing_databases() {
 
 #[test]
 fn benchmark_500_record_catalog_dump_batched_vs_unbatched() {
-    let sender = "bench_peer_sender_01";
+    let sender = SecretKey::generate().public().to_string();
+    let sender = sender.as_str();
 
     // Post-fix batched run on 2,000 seeded rows + 500 incoming CatalogDump records
     let dir_batched = TempDir::new().unwrap();
@@ -336,13 +340,13 @@ fn batch_ingestion_matches_single_record_helpers_state() {
         // Blocked blob
         block_blob(db, &h_blocked, Some("blocked")).unwrap();
 
-        // Legitimate tombstone for h_legit_tomb (signed by owner_a)
+        // Legitimate tombstone for h_legit_tomb (signed by owner_a, recorded locally)
         let legit_t = DeletionTombstone::create_signed(h_legit_tomb.clone(), owner_a.clone(), now - 60, &owner_a_sk);
-        assert!(record_deletion_tombstone(db, &legit_t).unwrap());
+        assert!(p2pstud_lib::storage::blob_tracker::record_deletion_tombstone_local(db, &legit_t).unwrap());
 
-        // Unauthorized preemptive tombstone for h_unauth_tomb (signed by attacker, file actually owned by owner_b)
+        // Preemptive remote tombstone for an unknown hash must be rejected
         let unauth_t = DeletionTombstone::create_signed(h_unauth_tomb.clone(), attacker.clone(), now - 60, &attacker_sk);
-        assert!(record_deletion_tombstone(db, &unauth_t).unwrap());
+        assert!(!record_deletion_tombstone(db, &unauth_t).unwrap());
 
         // Existing blob occupying "occupied.pdf"
         upsert_blob(db, &h_existing_occupied, Some("occupied.pdf"), 100, false, Some(&owner_b)).unwrap();
@@ -570,7 +574,8 @@ fn batch_catalog_enforces_500_per_owner_uncached_cap() {
     let dir = TempDir::new().unwrap();
     let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
 
-    let single_owner = "flooding_owner_node";
+    let single_owner = SecretKey::generate().public().to_string();
+    let single_owner = single_owner.as_str();
     let records: Vec<BlobRecord> = (0..520)
         .map(|i| BlobRecord {
             hash: make_hex_hash(500_000 + i),

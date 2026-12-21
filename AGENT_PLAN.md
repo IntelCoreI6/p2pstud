@@ -48,6 +48,6 @@
 | `src-tauri/src/storage/` | SQLite DB, blob tracker, eviction, scarcity, hosting worker, metadata stripper, path utils, pruning |
 | `src-tauri/src/commands/` | Tauri IPC commands (files, peers, storage, backups/updater, diagnostics) |
 | `src-tauri/src/bin/anchor.rs` | Headless anchor daemon (+ `docker/` deployment configs) |
-| `src/` | React 18 + TypeScript + Vite + Tailwind UI (`Explorer/`, `Viewers/`, `Modals/`, `Onboarding/`, `Settings/`, `Footer/`, `ui/`) |
+| `src/` | React 19 + TypeScript + Vite 6 + Tailwind v4 UI (`Explorer/`, `Viewers/`, `Modals/`, `Onboarding/`, `Settings/`, `Footer/`, `ui/`) |
 | `docs/` | Deferred Phase 3 spec & dated security audit reports (`docs/archive/` excluded from default context) |
 | `.github/workflows/build.yml` | SHA-pinned multi-platform CI & release workflow |
