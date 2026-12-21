@@ -358,4 +358,4 @@ rfd            = { version = "0.17", default-features = false, features = ["xdg-
 
 ---
 
-*Last updated: 2026-12-21 — synced R2, R7, R14, and added R25 roadmap with v0.1.66.*
+*Last updated: 2026-12-21 — synced R2, R7, R14, and added R25 roadmap with v0.2.0.*

@@ -13,9 +13,9 @@
 
 ## Live Status
 
-- **Current Version:** `v0.1.66` (`main` at `bb36b55`, tag `v0.1.66`)
-- **Last Completed Milestone:** Tracks 1–8 Comprehensive Security Audit & Remediation (`v0.1.66`) — see [CHANGELOG.md](./CHANGELOG.md) for full details.
-- **Build & Test Baseline:** `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --workspace` (**235 passed, 0 failed**: 213 lib, 12 anchor, 5 async_nonblocking, 5 sync_batch_benchmark), `npm run test -- --run` (**36 files, 224 passed, 0 failed**), `npm run build` (**passed**).
+- **Current Version:** `v0.2.0`
+- **Last Completed Milestone:** `v0.2.0` Release (major breaking protocol bump superseding `v0.1.66`) — Tracks 1–8 security hardening + merged upstream PRs `#88`–`#116` (React 19, Tailwind CSS v4, Vite 6, Vitest 4, Node `>=22`, `tokio 1.54.2`/`anyhow 1.0.105`/`rand 0.10.5`, tombstone/owner/quota/export/WebP/reparse-point fixes) + unified AGY `.agents/` docs structure; see [CHANGELOG.md](./CHANGELOG.md).
+- **Build & Test Baseline:** `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --offline -- -D warnings` (**0 warnings**), `cargo test --manifest-path src-tauri/Cargo.toml --offline` (**251 passed, 0 failed**: 229 lib, 12 anchor, 5 async_nonblocking, 5 sync_batch_benchmark), `npm run test -- --run` (**36 files, 224 passed, 0 failed**), `npm run build` (**passed**).
 - **Next Action:** Clear online supply-chain items (`T7-04` + GitHub Dependabot alert `#20`), then prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
 
 ---

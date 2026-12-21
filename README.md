@@ -25,7 +25,7 @@ You do **not** need a GitHub account or any coding knowledge to install `p2pstud
 3. Download and run the installer for your computer:
 
 ### Windows (10 & 11)
-- Download the file ending in **`-setup.exe`** (for example, `p2pstud_0.1.66_x64-setup.exe`).
+- Download the file ending in **`-setup.exe`** (for example, `p2pstud_0.2.0_x64-setup.exe`).
 - Double-click the downloaded file to install.
 - **If Windows shows a blue "Windows protected your PC" popup:** This happens because `p2pstud` is a free, open-source project without a paid Microsoft signing certificate. Click **More info**, then click **Run anyway**.
 
