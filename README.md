@@ -25,7 +25,7 @@ You do **not** need a GitHub account or any coding knowledge to install `p2pstud
 3. Download and run the installer for your computer:
 
 ### Windows (10 & 11)
-- Download the file ending in **`-setup.exe`** (for example, `p2pstud_0.1.61_x64-setup.exe`).
+- Download the file ending in **`-setup.exe`** (for example, `p2pstud_0.1.66_x64-setup.exe`).
 - Double-click the downloaded file to install.
 - **If Windows shows a blue "Windows protected your PC" popup:** This happens because `p2pstud` is a free, open-source project without a paid Microsoft signing certificate. Click **More info**, then click **Run anyway**.
 
@@ -62,7 +62,8 @@ Once installed, open **p2pstud**—it minimizes to your system tray when closed 
 - **Least-Privilege App Sandbox**: Built with Tauri v2 using minimal permissions (no unrestricted shell/filesystem access from the UI) and a strict Content Security Policy (CSP).
 - **Safe File Handling**: Blocks path traversal and Unicode filename spoofing (RTLO/Bidi), guards against ZIP bombs, locks out executable/macro masquerading, strips JPEG/PNG EXIF metadata losslessly, and applies Windows Mark-of-the-Web (`Zone.Identifier`) to downloaded files.
 - **Campus-Friendly Networking**: Disables UPnP/NAT-PMP (`PortmapperConfig::Disabled`), uses TLS 443 relay camouflage on campus SSIDs, and requires opt-in before auto-hosting files on public swarms.
-- **Local Blocklist & Cryptographic Identity**: Supports local content blocking with physical disk wipe; Ed25519 keys are stored with owner-only file permissions.
+- **Local Blocklist & Cryptographic Identity**: Supports local content blocking with physical disk wipe; Ed25519 keys are stored with owner-only file permissions; private swarms use Argon2id-derived keys and `v3` channel-separated signatures.
+- **Discovery & Transport Note**: Best suited for **private invite/passphrase study groups**. Automated internet discovery currently uses three public HTTPS `ntfy` rendezvous servers (`ntfy.tedomum.fr`, `ntfy.adminforge.de`, `ntfy.sh`) or a custom `rendezvous_url` (plus LAN UDP broadcast on Trusted networks and optional `bootstrap_peer`/anchor). Iroh's relay (`euc1-1.relay.n0.iroh.link`) forwards encrypted QUIC traffic when direct UDP is unavailable or suppressed on campus Wi-Fi. No BitTorrent DHT is used on Campus networks. Open-swarm mode should be treated as experimental until institutional identity is implemented.
 
 ---
 
@@ -70,7 +71,7 @@ Once installed, open **p2pstud**—it minimizes to your system tray when closed 
 
 ### Tech Stack
 - **Desktop Shell**: Tauri v2 (Rust backend, React 18 + Vite + TypeScript frontend)
-- **P2P Layer**: Embedded `iroh` 1.4, `iroh-blobs`, `iroh-relay`, `iroh-tickets` (EU relay default: `euc1-1.relay.n0.iroh.link`)
+- **P2P Layer**: Embedded `iroh` 1.4, `iroh-blobs`, `iroh-relay`, `iroh-tickets`, `argon2` (EU relay default: `euc1-1.relay.n0.iroh.link`)
 - **Local DB**: Embedded SQLite (`rusqlite` with bundled SQLite)
 - **Frontend**: React 18, TailwindCSS, Lucide Icons, PDF.js, Marked, DOMPurify
 - **Anchor Daemon**: Standalone Rust binary with optional Docker Compose setup

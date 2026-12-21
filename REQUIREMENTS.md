@@ -2,52 +2,9 @@
 
 > **Purpose:** This file is the single source of truth for ALL requirements gathered across chat sessions, user feedback, and design decisions. Update it whenever a new decision is made or a requirement changes. When context-switching to a new agent session, read this file FIRST — it captures everything that might not be obvious from the code alone.
 
-> **For agents:** After reading `AGENT_PLAN.md`, read this file before writing any code. If you make a design decision not covered here, ADD IT to the relevant section before finishing your session.
-
----
-
-## Changelog
-
-| Date | Change | Source |
-|---|---|---|
-| 2026-11-02 | Initial requirements captured from user specification | User prompt |
-| 2026-11-02 | Added Docker single-node build requirement | User follow-up |
-| 2026-11-02 | Added headless Docker node variant (no GUI, P2P only) | User follow-up |
-| 2026-11-02 | **Clarified**: Docker is optional; anchor binary is primary artifact; single container suffices | User follow-up |
-| 2026-11-02 | Frontend implementation verified: Vitest (9/9 tests pass), Vite build (100% pass) | Implementation |
-| 2026-11-02 | Rust backend & anchor binary implemented; .gitignore & CI workflows added | Implementation |
-| 2026-11-03 | Added system tray background persistence and close-to-tray window management | User goal |
-| 2026-11-03 | Fixed Windows 10/11 `WebView2Loader.dll` dynamic link dependency packaging | User feedback |
-| 2026-11-03 | Direct in-process blob ingestion avoiding flume RPC stream interruption | User bug report |
-| 2026-11-03 | Full cross-platform Linux parity (`xdg-open`, `0o600` secret key, `.deb`/`.AppImage` CI) | User prompt |
-| 2026-11-03 | Enabled multi-layer discovery (Local Swarm mDNS, n0 DNS pkarr, BitTorrent DHT) | User feedback |
-| 2026-11-03 | Real-time workspace catalog sync over QUIC (`/p2pstud/sync/1`) & on-demand download | User feedback |
-| 2026-11-03 | Orphaned file management & force cleanup when owner no longer exists | User requirement |
-| 2026-11-03 | **Active Swarm Hosting Auto-Fill**: Cache actively fills to ~80% to host and seed unpinned course files | User requirement |
-| 2026-11-03 | **Target Disk Bloat Elimination**: Stripped dependency debug symbols; added auto-pruning script | User requirement |
-| 2026-11-03 | **Real-Time Bandwidth Telemetry**: Replaced static mock speeds with dynamic byte-rate meter | User bug report |
-| 2026-11-03 | **Community Delete Voting / Consensus Moderation**: Prohibited non-owner deletion; added 3-vote quorum | User requirement |
-| 2026-11-03 | **Upload Processing Indication**: Added live upload queue drawer & file row progress tracking | User requirement |
-| 2026-11-03 | **Smart Least-Seeds Cache**: Auto-fill prioritizes replicating rare/endangered files with lowest seed count | User requirement |
-| 2026-11-03 | **Hierarchical Folder Support**: Virtual folder tree, directory navigation, "New Folder", folder-aware uploads | User requirement |
-| 2026-11-03 | **File Moving & Sole Seed Eviction Protection**: Drag/context file moving; block disk eviction if only seed | User requirement |
-| 2026-11-04 | **Multi-Instance Fix & Single Instance Plugin**: Added `tauri-plugin-single-instance` and fixed DB forward-migration bounds check | Bug fix |
-| 2026-11-04 | **Comprehensive Security Audit & Patching**: Path traversal defense, DOMPurify XSS mitigation, QUIC vote spoofing prevention, authorized file moves | Security audit |
-| 2026-11-04 | **P2P Swarm Network Secret**: Workspace passphrase derives dynamic QUIC ALPN to isolate classroom swarms from public discovery | User requirement |
-| 2026-11-04 | **Dev Mode ZIP Archive Import**: Fast bulk-importing of course packages in dev mode with Zip Slip directory traversal protection | User requirement |
-| 2026-11-04 | **Comprehensive Architecture & UX Alignment**: Finalized design specs for anchorless proof-of-storage, scarcity replication, SSD protection, Eduroam stealth mode, strict immutability, connection doctor, and onboarding wizard | Architectural grilling |
-| 2026-11-05 | **Cross-Platform PC Autostart & Custom Cache Location**: Added `tauri-plugin-autostart` (Windows, Linux, macOS) and configurable blob storage directory | User requirement |
-| 2026-11-05 | **ZIP Import Warning Modal & Toolbar Duplication Fix**: Added modal warning for unpacking ZIP archives with single-file alternative; removed duplicate empty folder toolbar buttons and fixed Back button shrink | Bug fix & UX |
-| 2026-11-08 | **Auto-Updater Pipeline Fix & NSIS Prioritization (v0.1.42)**: Cleared persistent update dismissal on launch; prioritized NSIS setup packages; automated background update polling | Bug fix |
-| 2026-11-08 | **SQLite WAL Truncation, Hardened Anti-Resurrection Tombstones & Bandwidth Settings (v0.1.43)**: Enforced periodic SQLite WAL checkpointing shrinking 4GB WAL; added dedicated Bandwidth & Battery tab; hardened recursive folder deletion against peer resurrection | Bug fix & UX |
-| 2026-11-13 | **Public Safety Iteration 1 (v0.1.51)**: Webview capability minimization (removed raw `shell`/`fs`), Windows Mark-of-the-Web (`Zone.Identifier`), Unicode Bidi/RTLO path sanitization, macro/web extension lockout, and PDF JavaScript quarantine | Public Safety |
-| 2026-11-13 | **Public Safety Iteration 2 (v0.1.52)**: Zero-Trust Auto-Hosting Guard (prevents blind public cache auto-fill/scarcity), Content Blocklist & Instant Quarantine (`blocked_blobs` with physical disk wipe), "Block & Purge Locally" context action, and P2P sync stream rate limiting (40 streams/10s, 500-item batch cap) | Public Safety |
-| 2026-11-13 | **Public Safety Iteration 3 (v0.1.53)**: Public Swarm Privacy Disclosures & Warnings, "Privacy Shield / Stealth Mode" P2P relay encapsulation & IP hiding, Sybil-Resistant Deletion Immunity (protecting pinned files from peer votes), and dual Decimal GB / Binary GiB cache telemetry metrics | Public Safety |
-| 2026-11-13 | **Build Fix for PDF.js Options (v0.1.54)**: Fixed TypeScript compilation failure in `PdfViewer.tsx` where `disableScripting` was not recognized in `DocumentInitParameters`; replaced with `isEvalSupported: false` and `enableXfa: false` | CI / Build Fix |
-| 2026-11-13 | **Public Safety Iteration 4 (v0.1.55)**: Community Quarantine Enforcement, Threat Reporting Reasons & Early Warning Badges, Backend Execution Locks, and Anti-Masquerading Binary Magic-Byte Detection | Public Safety |
-| 2026-11-13 | **Public Safety Iteration 5 (v0.1.56)**: Threat Details Inspector Modal, BLAKE3 Poison/Corruption Guard & Mobile Hotspot Auto-Throttling | Public Safety |
-| 2026-11-25 | **Public Safety Iteration 6 (v0.1.57)**: Lossless JPEG/PNG EXIF & Metadata Stripping, Local Blocklist Management UI & Secret/Username Diagnostic Log Scrubbing | Public Safety |
-| 2026-11-26 | **Public Safety Iteration 7 (v0.1.58)**: ZIP Bomb & Compression-Ratio Guards, Strict CSP Directives (`object-src`/`form-action`/`frame-ancestors`), Backup Restore Size Bounds & Sync Rate-Limiter Tests | Public Safety |
+> **For agents:** Read this file for *what* the app must do (`R1–R25`).
+> - Live status & active tasks: [AGENT_PLAN.md](./AGENT_PLAN.md)
+> - Chronological history & milestones: [CHANGELOG.md](./CHANGELOG.md)
 
 ---
 
@@ -81,11 +38,17 @@
 | R2.4 | Custom relay URL configurable (not hardcoded) | Must | ✅ |
 | R2.5 | Direct QUIC attempted first, relay used as fallback | Must | ✅ |
 | R2.6 | Relay must use TLS on port 443 | Must | ✅ |
-| R2.7 | Multi-layer discovery: `LocalSwarmDiscovery` (LAN mDNS), `discovery_n0` (DNS), `discovery_dht` (DHT) | Must | ✅ |
+| R2.7 | Multi-layer discovery: 3 HTTPS `ntfy` rendezvous servers (`ntfy.tedomum.fr`, `ntfy.adminforge.de`, `ntfy.sh` or custom HTTPS/443 `rendezvous_url`) on all networks, custom LAN UDP broadcast (port `27888`, Trusted only), and manual `bootstrap_peer`/anchor. `presets::N0` provides DNS/Pkarr lookup for already-known `NodeId`s (note: no BitTorrent DHT or mDNS is wired into `IrohEngine::start`) | Must | ✅ |
 | R2.8 | Peer count & status shown in UI telemetry footer | Should | ✅ |
 | R2.9 | Smart peer dialing: accepts `NodeTicket` (`node...`), JSON `NodeAddr`, `node_id@address`, or raw hex | Must | ✅ |
-| R2.10 | Background swarm maintenance loop: automatically connects to discovered local peers every 5s | Must | ✅ |
+| R2.10 | Background swarm maintenance loop: automatically reconciles catalog with configured `bootstrap_peer` and active peers every 60s | Must | ✅ |
 | R2.11 | Workspace catalog sync protocol over QUIC (`/p2pstud/sync/1`) exchanging file entries between peers | Must | ✅ |
+| R2.12 | **Signed Peer Exchange (PEX)**: Exchange bounded, signed active-peer tickets in `SyncMessage` so discovering any single peer reveals the rest of the swarm over QUIC/443 without depending on `ntfy` | Should | 📋 Planned |
+| R2.13 | **Anchor-Based Rendezvous**: Add an authenticated peer-introducer endpoint in `anchor.rs` (Iroh QUIC/443 or HTTPS) to remove public `ntfy` dependency, 4096-byte payload caps, and public spam | Should | 📋 Planned |
+| R2.14 | **Invite Links / QR Codes**: Bundle swarm passphrase + 1–2 online peer/anchor tickets for zero-config private study-group onboarding (paired with PEX) | Should | 📋 Planned |
+| R2.15 | **Optional Mainline DHT (BEP 44 / `pkarr`) Discovery**: Zero-server global fallback strictly for **Trusted networks only** (disabled on Campus stealth) | Could | 📋 Planned |
+| R2.16 | **Align `is_discovery_allowed` Policy (`network_profile.rs`)**: Either wire `is_discovery_allowed` into `IrohEngine::start` / `lan_discovery` or remove the dead DHT/mDNS stub so policy matches actual runtime behavior | Should | 📋 Planned |
+| R2.17 | **Argon2id `derive_sync_alpn` (`sync.rs`)**: Replace single-round BLAKE3 ALPN derivation with the cached Argon2id master key from `rendezvous.rs` (coordinate as a protocol bump) | Should | 📋 Planned |
 
 ---
 
@@ -229,9 +192,9 @@
 
 | ID | Requirement | Priority | Status |
 |---|---|---|---|
-| R14.1 | Bilateral Seeding Receipts: Peers issue and sign reciprocal transfer receipts for valid workspace BLAKE3 hashes when exchanging chunks (`anchor_voucher.rs`) | Must | ✅ |
+| R14.1 | Bilateral Seeding Receipts: Peers issue and sign reciprocal transfer receipts for valid workspace BLAKE3 hashes when exchanging chunks (`sync.rs`, `blob_tracker.rs`) | Must | ✅ |
 | R14.2 | Sybil Defense via Multi-Peer Receipts: Voting weight and governance actions require verified receipts across valid catalog files | Must | ✅ |
-| R14.3 | Anchor Attestation Hook: When an anchor daemon exists, it issues signed uptime/seeding vouchers to verify voting eligibility (`anchor_voucher.rs`) | Should | ✅ |
+| R14.3 | Anchor Attestation Hook: When an anchor daemon exists, it can issue signed uptime/seeding vouchers to verify voting eligibility (`blob_tracker.rs` / `anchor.rs`; no separate `anchor_voucher.rs` module exists yet) | Should | ⏳ |
 | R14.4 | Campus Email / SSO OTP (Phase 3 Deferred): Modular authentication interface allowing campus email verification via zero-domain Gmail SMTP relay | Could | ⏳ |
 
 ---
@@ -347,18 +310,28 @@
 
 ---
 
+## R25 — Security Hardening & Production Readiness Roadmap
+
+| ID | Requirement | Priority | Status |
+|---|---|---|---|
+| R25.1 | **Supply-Chain & Dependency Hygiene (`T7-04` + Dependabot `#20`)**: Upgrade `rusqlite` (`0.31.0` → `>= 0.34`, bundled SQLite past `3.45.1`), pin `docker/Dockerfile` base images to verified `@sha256:...` digests, and run `cargo audit` online | Must | 📋 Planned |
+| R25.2 | **Private-Swarm-First Default**: De-emphasize or default-off open-swarm mode with clear experimental/abuse warnings until Phase 3 institutional identity exists | Should | 📋 Planned |
+| R25.3 | **Fuzzing & Real-World Soak Testing**: Add `cargo-fuzz` targets for sync/ZIP/EXIF/announcement parsers; soak-test on real `eduroam`/campus Wi-Fi; verify end-to-end auto-update on Windows/Linux and ≤ 120 MB idle RAM under load | Should | 📋 Planned |
+
+---
+
 ## R7 — Dependency Matrix
 
 ```toml
 [dependencies]
 tauri          = { version = "2", features = ["tray-icon"] }
-tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-fs    = "2"
 tauri-plugin-autostart = "2"
+# tauri-plugin-dialog, tauri-plugin-shell, tauri-plugin-fs removed (AUDIT-20 least privilege)
 zip            = { version = "9.4.1", default-features = false, features = ["deflate"] }
 iroh           = "1.4"
 blake3         = "1"
+argon2         = "0.5"
 iroh-blobs     = "0.104"
 iroh-relay     = { version = "1.4", features = ["server"] }
 iroh-tickets   = "1.0"
@@ -367,25 +340,22 @@ socket2        = "0.5"
 rusqlite       = { version = "0.31", features = ["bundled", "backup"] }
 hex            = "0.4"
 serde          = { version = "1", features = ["derive"] }
-serde_json     = "1"
+serde_json     = "1.0.157"
 chrono         = { version = "0.4", features = ["serde", "clock"] }
-url            = "2"
+url            = "2.5.9"
 semver         = "1.0"
 reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 anyhow         = "1"
-thiserror      = "2"
-dirs           = "7"
 tracing        = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytes          = "1"
 rand           = "0.10"
-nonzero_ext    = "0.3"
 unicode-normalization = "0.1"
+tempfile       = "3"
 clap           = { version = "4", features = ["derive"] }
-governor       = "0.7"
 rfd            = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 ```
 
 ---
 
-*Last updated: 2026-12-09 — synced R6.1 and R7 dependency matrix with v0.1.58.*
+*Last updated: 2026-12-21 — synced R2, R7, R14, and added R25 roadmap with v0.1.66.*
