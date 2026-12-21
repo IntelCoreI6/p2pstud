@@ -337,6 +337,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
 
     // SECURITY (AUDIT-28): Reject remote tombstones with future timestamps (> now + 300s)
     // to prevent i64::MAX tombstone eclipse attacks, and cap remote tombstones per signer.
+    let mut has_same_owner_tombstone = false;
     if !is_local_origin {
         let now = now_unix();
         if tombstone.deleted_at > now.saturating_add(300) {
@@ -377,6 +378,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                 );
                 return Ok(false);
             }
+            has_same_owner_tombstone = true;
         }
         if existing_tombstone_owner.is_none() && owner_tombstone_count >= 200 {
             tracing::warn!(
@@ -387,11 +389,14 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
         }
     }
 
-    // 2. If the file is known locally and this is a remote tombstone from the network,
-    // verify pinned immunity and that the tombstone owner matches the known non-null owner.
+    // 2. For remote tombstones, require the blob to exist locally with a matching non-null owner
+    // and not be locally pinned (unless updating an existing verified tombstone from the same
+    // owner whose local_blobs row was already removed). Rejecting remote tombstones for unknown
+    // hashes prevents an attacker from preemptively censoring another owner's future upload
+    // without allowing unauthenticated catalog messages to erase signed tombstones.
     let mut had_local_blob = false;
     if !is_local_origin {
-        if let Ok(Some(existing)) = get_blob(db, &tombstone.hash) {
+        if let Some(existing) = get_blob(db, &tombstone.hash)? {
             had_local_blob = true;
             if existing.is_pinned {
                 tracing::warn!(
@@ -422,6 +427,13 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                     return Ok(false);
                 }
             }
+        } else if !has_same_owner_tombstone {
+            tracing::debug!(
+                hash = %tombstone.hash,
+                signer = %tombstone.owner_node_id,
+                "Rejected remote deletion tombstone: blob is not known in local catalog"
+            );
+            return Ok(false);
         }
     }
 
@@ -927,7 +939,10 @@ pub fn upsert_remote_catalog_blob(
 /// Bounded per-authenticated-sender uncached catalog insert quota (1-hour sliding window).
 /// Prevents a single rogue peer rotating freshly generated Ed25519 `owner_node_id` keypairs from
 /// exhausting `MAX_UNCACHED_TOTAL = 5000` and starving legitimate peers (Track 6 follow-up).
-const MAX_UNCACHED_PER_SENDER_PER_HOUR: u32 = 500;
+/// Total hourly cap (600) reserves 100 slots of live `FileAdded` headroom above the 500-entry
+/// bulk sync cap (`MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR` == `SYNC_BATCH_LIMIT`).
+const MAX_UNCACHED_PER_SENDER_PER_HOUR: u32 = 600;
+const MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR: u32 = 500;
 const SENDER_CATALOG_WINDOW_SECS: i64 = 3600;
 const MAX_TRACKED_CATALOG_SENDERS: usize = 4096;
 
@@ -943,6 +958,7 @@ fn check_and_consume_sender_uncached_quota(
     map: &mut std::collections::HashMap<String, (i64, u32)>,
     canon_sender: &str,
     now: i64,
+    is_bulk: bool,
 ) -> bool {
     if map.len() >= 1024 {
         map.retain(|_, (started, _)| now.saturating_sub(*started) < SENDER_CATALOG_WINDOW_SECS);
@@ -954,18 +970,23 @@ fn check_and_consume_sender_uncached_quota(
     if now.saturating_sub(entry.0) >= SENDER_CATALOG_WINDOW_SECS {
         *entry = (now, 0);
     }
-    if entry.1 >= MAX_UNCACHED_PER_SENDER_PER_HOUR {
+    let cap = if is_bulk {
+        MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR
+    } else {
+        MAX_UNCACHED_PER_SENDER_PER_HOUR
+    };
+    if entry.1 >= cap {
         return false;
     }
     entry.1 += 1;
     true
 }
 
-fn allow_sender_uncached_insert(canon_sender: &str, now: i64) -> bool {
+fn allow_sender_uncached_insert(canon_sender: &str, now: i64, is_bulk: bool) -> bool {
     let Ok(mut guard) = sender_uncached_quota_map().lock() else {
         return false;
     };
-    check_and_consume_sender_uncached_quota(&mut guard, canon_sender, now)
+    check_and_consume_sender_uncached_quota(&mut guard, canon_sender, now, is_bulk)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -985,33 +1006,11 @@ fn upsert_blob_internal(
         return Ok(());
     }
 
-    // SECURITY (TRACK-6): Never allow an untrusted remote catalog upsert (`!locally_present`)
-    // to purge a cryptographically verified deletion tombstone. Only a local upload
-    // (`locally_present == true`) may clear a mismatched tombstone.
-    if let Some(tombstone) = get_tombstone(db, hash)? {
-        if locally_present {
-            if let Some(owner) = owner_node_id {
-                if !crate::storage::db::is_matching_node_id(&tombstone.owner_node_id, owner) {
-                    tracing::warn!(
-                        hash = %hash,
-                        tombstone_owner = %tombstone.owner_node_id,
-                        file_owner = %owner,
-                        "Purging mismatched tombstone during local upload"
-                    );
-                    let conn = db.lock();
-                    let _ = conn.execute("DELETE FROM deleted_blobs WHERE hash = ?1", params![hash]);
-                } else {
-                    tracing::debug!(hash = %hash, "Skipping upsert for legitimately tombstoned blob");
-                    return Ok(());
-                }
-            } else {
-                tracing::debug!(hash = %hash, "Skipping upsert for tombstoned (deleted) blob");
-                return Ok(());
-            }
-        } else {
-            tracing::debug!(hash = %hash, "Skipping remote upsert for tombstoned (deleted) blob");
-            return Ok(());
-        }
+    // SECURITY (TRACK-6): Never purge signed deletion tombstones during catalog upserts.
+    // Intentional local re-uploads clear tombstones explicitly via `remove_deletion_tombstone`.
+    if is_blob_tombstoned(db, hash)? {
+        tracing::debug!(hash = %hash, "Skipping upsert for tombstoned (deleted) blob");
+        return Ok(());
     }
 
     let now = now_unix();
@@ -1114,7 +1113,7 @@ fn upsert_blob_internal(
 
         let owner_uncached: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
                 params![&effective_owner],
                 |r| r.get(0),
             )
@@ -1144,7 +1143,7 @@ fn upsert_blob_internal(
             return Ok(());
         }
 
-        if !allow_sender_uncached_insert(&effective_sender, now) {
+        if !allow_sender_uncached_insert(&effective_sender, now, false) {
             tracing::warn!(
                 sender = %effective_sender,
                 "Rejected remote catalog insert: per-sender hourly uncached quota reached"
@@ -1483,7 +1482,7 @@ pub fn ingest_remote_catalog_batch(
                 // Per-owner uncached insert cap (AUDIT-29)
                 let owner_uncached: i64 = tx
                     .prepare_cached(
-                        "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                        "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
                     )?
                     .query_row(params![&effective_owner], |r| r.get(0))
                     .unwrap_or(0);
@@ -1512,7 +1511,7 @@ pub fn ingest_remote_catalog_batch(
                     break 'upsert_guard None;
                 }
 
-                if !allow_sender_uncached_insert(&effective_sender, now) {
+                if !allow_sender_uncached_insert(&effective_sender, now, true) {
                     tracing::warn!(
                         sender = %effective_sender,
                         "Rejected remote catalog insert: per-sender hourly uncached quota reached"
@@ -1706,7 +1705,9 @@ pub fn ingest_remote_tombstones_batch(
                 }
             }
 
-            // Check local blob pinned immunity and owner authorization (AUDIT-01)
+            // Check local blob existence, pinned immunity, and owner authorization (AUDIT-01).
+            // Rejecting remote tombstones for unknown hashes prevents preemptive non-owner censorship,
+            // while still permitting same-owner refreshes of an already-recorded tombstone.
             let existing: Option<(i64, Option<String>)> = tx
                 .prepare_cached("SELECT is_pinned, owner_node_id FROM local_blobs WHERE hash = ?1")?
                 .query_row(params![t.hash], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1744,6 +1745,13 @@ pub fn ingest_remote_tombstones_batch(
                         continue;
                     }
                 }
+            } else if existing_tombstone_owner.is_none() {
+                tracing::debug!(
+                    hash = %t.hash,
+                    signer = %canon_owner,
+                    "Rejected remote deletion tombstone: blob is not known in local catalog"
+                );
+                continue;
             }
 
             // Persist verified tombstone (keep deleted_at and signature atomic;
@@ -3399,6 +3407,181 @@ mod tests {
     }
 
     #[test]
+    fn regression_remote_catalog_sync_never_purges_signed_tombstone() {
+        let (_dir, db) = make_db();
+
+        let peer_a_key = iroh::SecretKey::generate();
+        let peer_a_id = peer_a_key.public().to_string();
+        let peer_b_key = iroh::SecretKey::generate();
+        let peer_b_id = peer_b_key.public().to_string();
+
+        let hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        // Peer A owns the file and issues a cryptographically signed deletion tombstone.
+        upsert_blob(&db, hash, Some("peer_a_notes.pdf"), 4096, false, Some(&peer_a_id)).unwrap();
+        let tombstone_a = DeletionTombstone::create_signed(
+            hash.to_string(),
+            peer_a_id.clone(),
+            now_unix(),
+            &peer_a_key,
+        );
+        assert!(record_deletion_tombstone(&db, &tombstone_a).unwrap());
+        assert!(get_blob(&db, hash).unwrap().is_none());
+
+        // 1. Peer B attempts to hijack/resurrect via single-record FileAdded (upsert_remote_catalog_blob)
+        upsert_remote_catalog_blob(
+            &db,
+            hash,
+            Some("hijacked_by_b.pdf"),
+            4096,
+            Some(&peer_b_id),
+            Some(&peer_b_id),
+        )
+        .unwrap();
+
+        let stored_after_single = get_tombstone(&db, hash)
+            .unwrap()
+            .expect("Peer A's signed tombstone must remain in deleted_blobs");
+        assert_eq!(stored_after_single.owner_node_id, peer_a_id);
+        assert_eq!(stored_after_single.signature, tombstone_a.signature);
+        assert!(list_all_blobs(&db).unwrap().is_empty(), "local_blobs must remain empty");
+        assert!(get_blob(&db, hash).unwrap().is_none());
+        assert!(
+            !is_blob_authorized_for_serving(&db, hash).unwrap(),
+            "Tombstoned blob must not be authorized for serving"
+        );
+
+        // 2. Peer B attempts to hijack/resurrect via CatalogDump / CompactCatalogDump (ingest_remote_catalog_batch)
+        let batch_record = BlobRecord {
+            hash: hash.to_string(),
+            name: Some("hijacked_batch_b.pdf".to_string()),
+            size_bytes: 4096,
+            owner_node_id: Some(peer_b_id.clone()),
+            is_cached: true,
+            ..Default::default()
+        };
+        ingest_remote_catalog_batch(&db, vec![batch_record], Some(&peer_b_id)).unwrap();
+
+        let stored_after_batch = get_tombstone(&db, hash)
+            .unwrap()
+            .expect("Peer A's signed tombstone must remain in deleted_blobs after batch sync");
+        assert_eq!(stored_after_batch.owner_node_id, peer_a_id);
+        assert_eq!(stored_after_batch.signature, tombstone_a.signature);
+        assert!(list_all_blobs(&db).unwrap().is_empty(), "local_blobs must remain empty after batch sync");
+        assert!(get_blob(&db, hash).unwrap().is_none());
+        assert!(
+            !is_blob_authorized_for_serving(&db, hash).unwrap(),
+            "Tombstoned blob must not be authorized for serving after batch sync"
+        );
+    }
+
+    #[test]
+    fn regression_remote_tombstone_for_unknown_hash_rejected_to_prevent_preemptive_censorship() {
+        let (_dir, db) = make_db();
+
+        let attacker_key = iroh::SecretKey::generate();
+        let attacker_id = attacker_key.public().to_string();
+        let owner_key = iroh::SecretKey::generate();
+        let owner_id = owner_key.public().to_string();
+
+        let hash_single = "7777777777777777777777777777777777777777777777777777777777777777";
+        let hash_batch = "8888888888888888888888888888888888888888888888888888888888888888";
+
+        let preemptive_single = DeletionTombstone::create_signed(
+            hash_single.to_string(),
+            attacker_id.clone(),
+            now_unix(),
+            &attacker_key,
+        );
+        assert!(
+            !record_deletion_tombstone(&db, &preemptive_single).unwrap(),
+            "Remote tombstone for unknown hash must be rejected"
+        );
+        assert!(!is_blob_tombstoned(&db, hash_single).unwrap());
+
+        let preemptive_batch = DeletionTombstone::create_signed(
+            hash_batch.to_string(),
+            attacker_id.clone(),
+            now_unix(),
+            &attacker_key,
+        );
+        let accepted = ingest_remote_tombstones_batch(&db, vec![preemptive_batch.clone()]).unwrap();
+        assert!(accepted.is_empty(), "Batch remote tombstone for unknown hash must be rejected");
+        assert!(!is_blob_tombstoned(&db, hash_batch).unwrap());
+
+        // Legitimate owner can still publish both hashes afterward.
+        upsert_remote_catalog_blob(
+            &db,
+            hash_single,
+            Some("legit_single.pdf"),
+            1024,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        upsert_remote_catalog_blob(
+            &db,
+            hash_batch,
+            Some("legit_batch.pdf"),
+            2048,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        let single_blob = get_blob(&db, hash_single)
+            .unwrap()
+            .expect("Synced single hash must exist in local_blobs catalog map");
+        let batch_blob = get_blob(&db, hash_batch)
+            .unwrap()
+            .expect("Synced batch hash must exist in local_blobs catalog map");
+        assert_eq!(single_blob.seed_count, 0, "Zero-seeder synced file must remain in catalog map");
+        assert_eq!(batch_blob.seed_count, 0, "Zero-seeder synced file must remain in catalog map");
+        assert!(!single_blob.is_cached, "Uncached synced file must remain in catalog map");
+        assert!(!batch_blob.is_cached, "Uncached synced file must remain in catalog map");
+
+        // Non-owner tombstones for synced entries must still be rejected.
+        assert!(
+            !record_deletion_tombstone(&db, &preemptive_single).unwrap(),
+            "Non-owner tombstone for synced catalog entry must be rejected"
+        );
+        let rejected_batch = ingest_remote_tombstones_batch(&db, vec![preemptive_batch]).unwrap();
+        assert!(
+            rejected_batch.is_empty(),
+            "Non-owner batch tombstone for synced catalog entry must be rejected"
+        );
+
+        // Legitimate owner tombstones for uncached, zero-seeder synced entries must be accepted.
+        let owner_tombstone_single = DeletionTombstone::create_signed(
+            hash_single.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_key,
+        );
+        assert!(
+            record_deletion_tombstone(&db, &owner_tombstone_single).unwrap(),
+            "Owner tombstone for synced zero-seeder catalog entry must be accepted"
+        );
+        assert!(is_blob_tombstoned(&db, hash_single).unwrap());
+        assert!(get_blob(&db, hash_single).unwrap().is_none());
+
+        let owner_tombstone_batch = DeletionTombstone::create_signed(
+            hash_batch.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_key,
+        );
+        let accepted_owner =
+            ingest_remote_tombstones_batch(&db, vec![owner_tombstone_batch]).unwrap();
+        assert_eq!(
+            accepted_owner,
+            vec![hash_batch.to_string()],
+            "Owner batch tombstone for synced zero-seeder catalog entry must be accepted"
+        );
+        assert!(is_blob_tombstoned(&db, hash_batch).unwrap());
+        assert!(get_blob(&db, hash_batch).unwrap().is_none());
+    }
+
+    #[test]
     fn test_block_and_unblock_blob() {
         let (_dir, db) = make_db();
         let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -4580,10 +4763,12 @@ mod tests {
         );
         for i in 0..200usize {
             let h = format!("b{:063x}", i);
+            upsert_blob(&db, &h, Some(&format!("cap_{i}.pdf")), 1024, false, Some(&attacker_id)).unwrap();
             let t = DeletionTombstone::create_signed(h, attacker_id.clone(), now, &attacker_sk);
             assert!(record_deletion_tombstone(&db, &t).unwrap());
         }
         let h_201 = format!("b{:063x}", 201);
+        upsert_blob(&db, &h_201, Some("cap_201.pdf"), 1024, false, Some(&attacker_id)).unwrap();
         let t_201 = DeletionTombstone::create_signed(h_201, attacker_id.clone(), now, &attacker_sk);
         assert!(
             !record_deletion_tombstone(&db, &t_201).unwrap(),
@@ -4651,18 +4836,142 @@ mod tests {
     fn todo_sender_uncached_quota_blocks_key_rotation_flood() {
         let mut map = std::collections::HashMap::new();
         let now = 1_700_000_000i64;
-        for _ in 0..MAX_UNCACHED_PER_SENDER_PER_HOUR {
-            assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-a", now));
+
+        // A full bulk catalog dump (500 entries) consumes the bulk cap without consuming live headroom.
+        for _ in 0..MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR {
+            assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, true));
         }
-        assert!(!check_and_consume_sender_uncached_quota(&mut map, "sender-a", now));
-        // Independent peer still has its own quota.
-        assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-b", now));
-        // Window expiry resets quota cleanly.
+        // Further bulk inserts are blocked at the bulk cap.
+        assert!(!check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, true));
+
+        // Live FileAdded inserts still succeed in the reserved headroom up to the hourly cap.
+        let live_headroom = MAX_UNCACHED_PER_SENDER_PER_HOUR - MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR;
+        assert!(live_headroom > 0);
+        for _ in 0..live_headroom {
+            assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, false));
+        }
+        // Once the hourly cap is reached, live inserts are blocked too.
+        assert!(!check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, false));
+
+        // Independent peer still has its own bulk and live quota.
+        assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-b", now, true));
+        assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-b", now, false));
+
+        // Window expiry resets quota cleanly for both bulk and live inserts.
         assert!(check_and_consume_sender_uncached_quota(
             &mut map,
             "sender-a",
-            now + SENDER_CATALOG_WINDOW_SECS
+            now + SENDER_CATALOG_WINDOW_SECS,
+            true
         ));
+        assert!(check_and_consume_sender_uncached_quota(
+            &mut map,
+            "sender-a",
+            now + SENDER_CATALOG_WINDOW_SECS,
+            false
+        ));
+    }
+
+    #[test]
+    fn remote_catalog_owner_cap_counts_mixed_case_and_padded_legacy_rows() {
+        let owner_id = iroh::SecretKey::generate().public().to_string();
+        let sender_id = iroh::SecretKey::generate().public().to_string();
+        let upper_padded = format!("  {}  ", owner_id.to_ascii_uppercase());
+        let mixed_padded = format!(
+            " {}{} ",
+            owner_id[..16].to_ascii_uppercase(),
+            &owner_id[16..]
+        );
+
+        let seed_legacy_rows = |db: &Database, base_idx: usize, count: i64| {
+            let conn = db.lock();
+            for i in 0..count {
+                let legacy_owner = if i % 2 == 0 {
+                    upper_padded.as_str()
+                } else {
+                    mixed_padded.as_str()
+                };
+                let hash = make_test_blob_hash(base_idx + i as usize);
+                conn.execute(
+                    "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at)
+                     VALUES(?1, ?2, 128, 1, 0, ?3, 0)",
+                    params![hash, format!("Legacy/file_{i}.pdf"), legacy_owner],
+                )
+                .unwrap();
+            }
+        };
+
+        // 1. Live single-record path (upsert_remote_catalog_blob -> upsert_blob_internal)
+        let (_dir1, db1) = make_db();
+        seed_legacy_rows(&db1, 60_000, MAX_UNCACHED_PER_OWNER - 1);
+
+        let live_ok_hash = make_test_blob_hash(61_000);
+        let live_blocked_hash = make_test_blob_hash(61_001);
+        upsert_remote_catalog_blob(
+            &db1,
+            &live_ok_hash,
+            Some("Legacy/live_ok.pdf"),
+            256,
+            Some(&owner_id),
+            Some(&sender_id),
+        )
+        .unwrap();
+        upsert_remote_catalog_blob(
+            &db1,
+            &live_blocked_hash,
+            Some("Legacy/live_blocked.pdf"),
+            256,
+            Some(&owner_id),
+            Some(&sender_id),
+        )
+        .unwrap();
+
+        assert!(
+            get_blob(&db1, &live_ok_hash).unwrap().is_some(),
+            "500th uncached row for owner should be accepted"
+        );
+        assert!(
+            get_blob(&db1, &live_blocked_hash).unwrap().is_none(),
+            "501st uncached row must be rejected when legacy mixed-case/padded rows already count toward MAX_UNCACHED_PER_OWNER"
+        );
+        assert_eq!(count_uncached_rows(&db1), MAX_UNCACHED_PER_OWNER);
+
+        // 2. Bulk batch ingestion path (ingest_remote_catalog_batch)
+        let (_dir2, db2) = make_db();
+        let sender_id_2 = iroh::SecretKey::generate().public().to_string();
+        seed_legacy_rows(&db2, 70_000, MAX_UNCACHED_PER_OWNER - 1);
+
+        let batch_ok_hash = make_test_blob_hash(71_000);
+        let batch_blocked_hash = make_test_blob_hash(71_001);
+        let batch = vec![
+            BlobRecord {
+                hash: batch_ok_hash.clone(),
+                name: Some("Legacy/batch_ok.pdf".to_string()),
+                size_bytes: 256,
+                owner_node_id: Some(owner_id.clone()),
+                is_cached: false,
+                ..Default::default()
+            },
+            BlobRecord {
+                hash: batch_blocked_hash.clone(),
+                name: Some("Legacy/batch_blocked.pdf".to_string()),
+                size_bytes: 256,
+                owner_node_id: Some(owner_id.clone()),
+                is_cached: false,
+                ..Default::default()
+            },
+        ];
+        ingest_remote_catalog_batch(&db2, batch, Some(&sender_id_2)).unwrap();
+
+        assert!(
+            get_blob(&db2, &batch_ok_hash).unwrap().is_some(),
+            "500th uncached row in batch for owner should be accepted"
+        );
+        assert!(
+            get_blob(&db2, &batch_blocked_hash).unwrap().is_none(),
+            "501st uncached row in batch must be rejected when legacy mixed-case/padded rows already count toward MAX_UNCACHED_PER_OWNER"
+        );
+        assert_eq!(count_uncached_rows(&db2), MAX_UNCACHED_PER_OWNER);
     }
 
     fn encode_base32_nopad_test(bytes: &[u8]) -> String {
@@ -4696,6 +5005,8 @@ mod tests {
         let fresh_base32 = encode_base32_nopad_test(fresh_pub.as_bytes());
         assert_ne!(fresh_canon, fresh_base32);
         let base32_hash = format!("c{:063x}", 0);
+        upsert_blob(&db, &base32_hash, Some("fresh_b32.pdf"), 1024, false, Some(&fresh_canon))
+            .unwrap();
         let base32_t = DeletionTombstone::create_signed(
             base32_hash.clone(),
             fresh_base32,
@@ -4717,11 +5028,15 @@ mod tests {
 
         for i in 0..200usize {
             let h = format!("d{:063x}", i);
+            upsert_blob(&db, &h, Some(&format!("peer_{i}.pdf")), 1024, false, Some(&peer_canon))
+                .unwrap();
             let t = DeletionTombstone::create_signed(h, peer_canon.clone(), now, &peer_key);
             assert!(record_deletion_tombstone(&db, &t).unwrap());
         }
 
         let h_201_b32 = format!("d{:063x}", 201);
+        upsert_blob(&db, &h_201_b32, Some("peer_201_b32.pdf"), 1024, false, Some(&peer_canon))
+            .unwrap();
         let t_201_b32 =
             DeletionTombstone::create_signed(h_201_b32.clone(), peer_base32, now, &peer_key);
         assert!(t_201_b32.verify());
@@ -4737,6 +5052,8 @@ mod tests {
         assert!(!is_blob_tombstoned(&db, &h_201_b32).unwrap());
 
         let h_201_upper = format!("d{:063x}", 202);
+        upsert_blob(&db, &h_201_upper, Some("peer_201_upper.pdf"), 1024, false, Some(&peer_canon))
+            .unwrap();
         let t_201_upper =
             DeletionTombstone::create_signed(h_201_upper.clone(), peer_upper, now, &peer_key);
         assert!(
@@ -4760,6 +5077,7 @@ mod tests {
         let other_id = other_key.public().to_string();
 
         let hash = "e111111111111111111111111111111111111111111111111111111111111111";
+        upsert_blob(&db, hash, Some("owner_file.pdf"), 1024, false, Some(&owner_id)).unwrap();
         let now = now_unix();
         let owner_t1 =
             DeletionTombstone::create_signed(hash.to_string(), owner_id.clone(), now - 60, &owner_key);
