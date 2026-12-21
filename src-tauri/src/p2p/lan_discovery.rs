@@ -84,26 +84,58 @@ fn record_peer_cooldown(
     true
 }
 
+/// Returns true when the active discovery socket should be rebound because either
+/// its bound IPv4 address differs from `desired_ip` (Campus <-> Trusted transition)
+/// or it fell back to an ephemeral port instead of `expected_port`.
+fn should_rebind_discovery_socket(
+    bound_ip: Ipv4Addr,
+    bound_port: Option<u16>,
+    desired_ip: Ipv4Addr,
+    expected_port: u16,
+) -> bool {
+    bound_ip != desired_ip || bound_port != Some(expected_port)
+}
+
+/// Returns true when a newly created discovery socket should replace the active socket.
+/// Always replaces on an IP transition (Campus <-> Trusted); when retrying for the same IP,
+/// replaces only if the new socket successfully claimed `expected_port`.
+fn should_replace_discovery_socket(
+    current_ip: Ipv4Addr,
+    desired_ip: Ipv4Addr,
+    new_port: Option<u16>,
+    expected_port: u16,
+) -> bool {
+    current_ip != desired_ip || new_port == Some(expected_port)
+}
+
 /// Create a reusable discovery UDP socket bound to `bind_ip`.
 fn create_discovery_socket_for_ip(port: u16, bind_ip: Ipv4Addr) -> Option<tokio::net::UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     let _ = socket.set_reuse_address(true);
+    #[cfg(all(
+        unix,
+        not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+    ))]
+    let _ = socket.set_reuse_port(true);
     if bind_ip == Ipv4Addr::UNSPECIFIED {
         let _ = socket.set_broadcast(true);
     }
     let _ = socket.set_nonblocking(true);
 
     let bind_addr = SocketAddrV4::new(bind_ip, port);
-    if socket.bind(&bind_addr.into()).is_ok() {
-        let std_socket: std::net::UdpSocket = socket.into();
-        tokio::net::UdpSocket::from_std(std_socket).ok()
-    } else {
+    if let Err(err) = socket.bind(&bind_addr.into()) {
+        tracing::warn!(
+            %bind_ip,
+            port,
+            error = %err,
+            "Failed to bind LAN discovery socket to port; falling back to ephemeral port"
+        );
         // Fallback: bind to an ephemeral port to allow outgoing announcements even if port is occupied
         let fallback_addr = SocketAddrV4::new(bind_ip, 0);
         let _ = socket.bind(&fallback_addr.into());
-        let std_socket: std::net::UdpSocket = socket.into();
-        tokio::net::UdpSocket::from_std(std_socket).ok()
     }
+    let std_socket: std::net::UdpSocket = socket.into();
+    tokio::net::UdpSocket::from_std(std_socket).ok()
 }
 
 /// Start local LAN & loopback peer discovery in the background.
@@ -189,16 +221,36 @@ pub fn start_lan_discovery(
             };
             let send_socket = {
                 let current = send_socket_state.read().await;
-                if current.0 == desired_ip {
+                let current_port = current.1.local_addr().ok().map(|addr| addr.port());
+                if !should_rebind_discovery_socket(
+                    current.0,
+                    current_port,
+                    desired_ip,
+                    LAN_DISCOVERY_PORT,
+                ) {
                     current.1.clone()
                 } else {
                     drop(current);
                     let mut write = send_socket_state.write().await;
-                    if write.0 != desired_ip {
+                    let write_port = write.1.local_addr().ok().map(|addr| addr.port());
+                    if should_rebind_discovery_socket(
+                        write.0,
+                        write_port,
+                        desired_ip,
+                        LAN_DISCOVERY_PORT,
+                    ) {
                         if let Some(new_sock) =
                             create_discovery_socket_for_ip(LAN_DISCOVERY_PORT, desired_ip)
                         {
-                            *write = (desired_ip, Arc::new(new_sock));
+                            let new_port = new_sock.local_addr().ok().map(|addr| addr.port());
+                            if should_replace_discovery_socket(
+                                write.0,
+                                desired_ip,
+                                new_port,
+                                LAN_DISCOVERY_PORT,
+                            ) {
+                                *write = (desired_ip, Arc::new(new_sock));
+                            }
                         }
                     }
                     write.1.clone()
@@ -651,5 +703,127 @@ mod tests {
         let any_sock = create_discovery_socket_for_ip(0, Ipv4Addr::UNSPECIFIED)
             .expect("unspecified discovery socket must bind");
         assert_eq!(any_sock.local_addr().unwrap().ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn rebind_and_replace_predicates_handle_ip_and_port_mismatches() {
+        // Matching IP and expected discovery port does not trigger a rebind.
+        assert!(!should_rebind_discovery_socket(
+            Ipv4Addr::LOCALHOST,
+            Some(LAN_DISCOVERY_PORT),
+            Ipv4Addr::LOCALHOST,
+            LAN_DISCOVERY_PORT,
+        ));
+        assert!(!should_rebind_discovery_socket(
+            Ipv4Addr::UNSPECIFIED,
+            Some(LAN_DISCOVERY_PORT),
+            Ipv4Addr::UNSPECIFIED,
+            LAN_DISCOVERY_PORT,
+        ));
+
+        // IP mismatch (Campus <-> Trusted) triggers a rebind even when on the discovery port.
+        assert!(should_rebind_discovery_socket(
+            Ipv4Addr::LOCALHOST,
+            Some(LAN_DISCOVERY_PORT),
+            Ipv4Addr::UNSPECIFIED,
+            LAN_DISCOVERY_PORT,
+        ));
+        assert!(should_rebind_discovery_socket(
+            Ipv4Addr::UNSPECIFIED,
+            Some(LAN_DISCOVERY_PORT),
+            Ipv4Addr::LOCALHOST,
+            LAN_DISCOVERY_PORT,
+        ));
+
+        // Ephemeral or unknown port on the desired IP triggers a retry rebind.
+        assert!(should_rebind_discovery_socket(
+            Ipv4Addr::UNSPECIFIED,
+            Some(54321),
+            Ipv4Addr::UNSPECIFIED,
+            LAN_DISCOVERY_PORT,
+        ));
+        assert!(should_rebind_discovery_socket(
+            Ipv4Addr::LOCALHOST,
+            None,
+            Ipv4Addr::LOCALHOST,
+            LAN_DISCOVERY_PORT,
+        ));
+
+        // IP transitions always replace the active socket (even on ephemeral fallback) so
+        // Campus loopback isolation / Trusted broadcast takes effect and the old socket can drop.
+        assert!(should_replace_discovery_socket(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Some(54321),
+            LAN_DISCOVERY_PORT,
+        ));
+        assert!(should_replace_discovery_socket(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Some(LAN_DISCOVERY_PORT),
+            LAN_DISCOVERY_PORT,
+        ));
+
+        // Same-IP retries replace the active socket only if the new socket claimed the expected port.
+        assert!(should_replace_discovery_socket(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::UNSPECIFIED,
+            Some(LAN_DISCOVERY_PORT),
+            LAN_DISCOVERY_PORT,
+        ));
+        assert!(!should_replace_discovery_socket(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::UNSPECIFIED,
+            Some(54322),
+            LAN_DISCOVERY_PORT,
+        ));
+        assert!(!should_replace_discovery_socket(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            None,
+            LAN_DISCOVERY_PORT,
+        ));
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+    ))]
+    #[tokio::test]
+    async fn create_discovery_socket_allows_overlapping_loopback_and_unspecified_binds() {
+        // Campus -> Trusted: hold 127.0.0.1:<shared_port> while binding 0.0.0.0:<shared_port>.
+        let loopback_first = create_discovery_socket_for_ip(0, Ipv4Addr::LOCALHOST)
+            .expect("initial loopback socket must bind");
+        let shared_port = loopback_first.local_addr().unwrap().port();
+        assert_ne!(shared_port, 0);
+
+        let unspecified_overlap =
+            create_discovery_socket_for_ip(shared_port, Ipv4Addr::UNSPECIFIED)
+                .expect("overlapping unspecified socket must bind");
+        let overlap_addr = unspecified_overlap.local_addr().unwrap();
+        assert_eq!(overlap_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(
+            overlap_addr.port(),
+            shared_port,
+            "SO_REUSEPORT should allow 0.0.0.0 to claim the same port while 127.0.0.1 is still open"
+        );
+        drop(unspecified_overlap);
+        drop(loopback_first);
+
+        // Trusted -> Campus: hold 0.0.0.0:<shared_port_2> while binding 127.0.0.1:<shared_port_2>.
+        let unspecified_first = create_discovery_socket_for_ip(0, Ipv4Addr::UNSPECIFIED)
+            .expect("initial unspecified socket must bind");
+        let shared_port_2 = unspecified_first.local_addr().unwrap().port();
+        assert_ne!(shared_port_2, 0);
+
+        let loopback_overlap = create_discovery_socket_for_ip(shared_port_2, Ipv4Addr::LOCALHOST)
+            .expect("overlapping loopback socket must bind");
+        let overlap_addr_2 = loopback_overlap.local_addr().unwrap();
+        assert_eq!(overlap_addr_2.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            overlap_addr_2.port(),
+            shared_port_2,
+            "SO_REUSEPORT should allow 127.0.0.1 to claim the same port while 0.0.0.0 is still open"
+        );
     }
 }
