@@ -21,6 +21,6 @@ Use this workflow after completing any bug fix, security hardening, or feature c
    - `src-tauri/Cargo.toml` (`version =`)
    - `src-tauri/tauri.conf.json` (`"version"`)
 4. **Update `AGENT_PLAN.md`:**
-   - Update `Last session`, `Last completed task`, and `Next action` in the live status header.
-   - Record the completed milestone or task summary.
+   - Update `Current Version`, `Last Completed Milestone`, `Build & Test Baseline`, and `Next Action` in `## Live Status`.
+   - Record the completed milestone or task summary in `## Completed Milestones Summary` and update `## Active / Next Tasks`.
 5. **Check `git status` and `git diff --stat`** to confirm no unintended files, lockfile noise, or version mismatches exist.

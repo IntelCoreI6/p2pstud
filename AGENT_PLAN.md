@@ -4,157 +4,50 @@
 >
 > **Companion files:**
 > - `AGENTS.md` — Orchestrator checklist, subagent file ownership, handoff format
-> - `.agent/rules/` — Always-on invariants and scoped Rust/Frontend rules
-> - `.agent/workflows/` — `/verify-and-bump` and `/scoped-audit` workflows
-> - `REQUIREMENTS.md` — Living requirements specification (R1–R24) and changelog
+> - `.agents/rules/` — Always-on invariants and scoped Rust/Frontend rules
+> - `.agents/skills/` — On-demand skills (`/verify-and-bump`, `/scoped-audit`)
+> - `REQUIREMENTS.md` — Living requirements specification (`R1–R25`)
+> - `CHANGELOG.md` — Chronological history & completed milestones
 
 ---
 
 ## Live Status
 
-- **Current Version:** `v0.1.65`
-- **Last Completed Milestone:** Post-`v0.1.64` PR Audit & Remediation (fixed `FocusVisibleBaseline` & `ipcContract` CI regressions; closed keep-alive `iroh_blobs` network-switch/auth bypass in `GuardedBlobsProtocol` & `authorize_hashes`; excluded quarantined/tombstoned blobs and capped/deduplicated `GetManyRequest` in `is_blob_authorized_for_serving`; re-aligned `settings.network_secret`, ran migrations, and preserved `blocked_blobs` on backup restore; added 256 MiB in-memory cap & zero-copy disk re-index in `read_file_bytes`/`load_blob_bytes`; hardened OOXML/ODF `embeddings/` & `[Content_Types].xml` scanning; added `Database::network_generation` batch-sync TOCTOU guard, atomic `write_private_file`, generation-aware `DiskSizeCache`, private-swarm auth on `broadcast_catalog_event_with_db`, and frontend `OnboardingWizard`/`PdfViewer`/`ModalDialog`/`MarkdownEditor` fixes).
-- **Build & Test Baseline:** `npm run test -- --run` (53 passed), `npm run build` (clean production build), and `rustfmt --edition 2021` AST parse verification across all 21 modified Rust files passing. Note: local Windows host lacks `gcc.exe`/`link.exe` for `ring` C build script; full `cargo clippy` & `cargo test --workspace` verified via GitHub Actions CI.
-- **Next Action:** Commit `v0.1.62` and verify GitHub Actions multi-platform CI (`cargo test --workspace` + `tauri build`).
+- **Current Version:** `v0.2.0`
+- **Last Completed Milestone:** `v0.2.0` Release (major breaking protocol bump superseding `v0.1.66`) — Tracks 1–8 security hardening + merged upstream PRs `#88`–`#116` (React 19, Tailwind CSS v4, Vite 6, Vitest 4, Node `>=22`, `tokio 1.54.2`/`anyhow 1.0.105`/`rand 0.10.5`, tombstone/owner/quota/export/WebP/reparse-point fixes) + unified AGY `.agents/` docs structure; see [CHANGELOG.md](./CHANGELOG.md).
+- **Build & Test Baseline:** `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --offline -- -D warnings` (**0 warnings**), `cargo test --manifest-path src-tauri/Cargo.toml --offline` (**251 passed, 0 failed**: 229 lib, 12 anchor, 5 async_nonblocking, 5 sync_batch_benchmark), `npm run test -- --run` (**36 files, 224 passed, 0 failed**), `npm run build` (**passed**).
+- **Next Action:** Clear online supply-chain items (`T7-04` + GitHub Dependabot alert `#20`), then prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
 
 ---
 
 ## Active / Next Tasks
 
-| Priority | Task | Status | Notes |
-|---|---|---|---|
-| — | Phase 3 Institutional Auth (`docs/KULEUVEN_AUTH_SPEC.md`) | ⏳ Deferred | Do not implement until zero-domain / light-VPS constraints are lifted. |
-| — | Anchor userspace rate limiter activation (`SessionLimiter`) | ⏳ Staged | Use Linux `tc` / `wondershaper` on VPS until `iroh-blobs` exposes per-stream hooks. |
+| Priority | Req ID | Task | Status | Notes |
+|---|---|---|---|---|
+| **High** | R25.1 | Resolve GitHub Dependabot alert `#20` & `T7-04` supply-chain upgrades | 📋 Planned | Upgrade `rusqlite` (`0.31.0` → `>= 0.34`, bundled SQLite past `3.45.1` for CVE-2025-29087 / CVE-2025-3277 / CVE-2025-6965), pin `docker/Dockerfile` base images to verified `@sha256:...` digests, and run `cargo audit` online. |
+| **High** | R2.12 | Signed Peer Exchange (PEX) in `SyncMessage` (`sync.rs`) | 📋 Planned | Exchange bounded, signed active-peer tickets during QUIC catalog sync so discovering any single peer reveals the rest of the swarm without relying on `ntfy`. |
+| **High** | R2.13 | Anchor-based rendezvous over QUIC/443 or HTTPS (`anchor.rs`) | 📋 Planned | Add an authenticated peer-introducer endpoint to the anchor daemon to drop public `ntfy` dependency, 4096-byte payload limits, and public spam/flooding. |
+| **Medium** | R2.14 | Invite links / QR codes for private study groups | 📋 Planned | Bundle passphrase + 1–2 online peer/anchor tickets for zero-config onboarding (paired with PEX). |
+| **Medium** | R2.16 | Wire or remove dead `is_discovery_allowed` stub (`network_profile.rs`) | 📋 Planned | Currently only called by its own unit test; does not actually control `presets::N0` lookup or `lan_discovery`. Align policy enforcement with actual discovery behavior. |
+| **Medium** | R2.17 | Migrate `derive_sync_alpn` (`sync.rs`) to Argon2id master key | 📋 Planned | Currently uses single-round BLAKE3 (`p2pstud-net-secret:{trimmed}`); reuse cached Argon2id master key from `rendezvous.rs` in the next planned protocol bump. |
+| **Medium** | R25.2 | Default-off / experimental warning for open-swarm mode | 📋 Planned | Steer users toward invite-only private swarms until Phase 3 institutional identity exists to resist open-swarm Sybil/abuse risks. |
+| **Medium** | R25.3 | Real-world soak testing, RAM check & parser fuzzing | 📋 Planned | Test on real `eduroam`/campus Wi-Fi, verify end-to-end Windows/Linux auto-update, measure ≤ 120 MB idle RAM under load, and add `cargo-fuzz` targets (sync, ZIP, EXIF, announcement). |
+| **Low** | R2.15 | Optional Mainline DHT (BEP 44 / `pkarr`) discovery | 📋 Planned | **Trusted networks only** (strictly disabled on Campus stealth) for zero-server fallback when `ntfy` and anchors are unavailable. |
+| — | R14.4 | Phase 3 Institutional Auth (`docs/KULEUVEN_AUTH_SPEC.md`) | ⏳ Deferred | Do not implement until zero-domain / light-VPS constraints are lifted. |
+| — | R5.5–R5.7 | Anchor userspace rate limiter activation (`SessionLimiter`) | ⏳ Staged | Use Linux `tc` / `wondershaper` on VPS until `iroh-blobs` exposes per-stream hooks. |
 
 ---
 
-## Completed Milestones Summary (Steps 1–90, up to v0.1.60)
+## Repo Layout (High-Level)
 
-| Era | Steps | Version(s) | Key Deliverables |
-|---|---|---|---|
-| **Phase 1: Core MVP** | 1–20 | `v0.1.0`–`v0.1.5` | Tauri v2 + Iroh engine, Ed25519 identity (`0o600`/ACL), SQLite blob tracker & LRU eviction (90%→80%), React 18 file explorer, PDF.js & Markdown viewers, telemetry footer, headless `anchor` daemon + Docker, system tray persistence, GitHub Actions CI (`build.yml`). |
-| **Swarm & Collaboration** | 21–32 | `v0.1.6`–`v0.1.10` | Linux/Windows parity, multi-layer discovery, QUIC catalog sync (`/p2pstud/sync/1`), 80% auto-fill hosting, live bandwidth telemetry, hierarchical virtual folders, sole-seed eviction protection, 86% consensus delete/keep voting + 24h grace period, single-instance lock, swarm passphrase ALPN isolation, dev ZIP import. |
-| **Phase 2: Campus Hardening & UX** | 33–55 | `v0.1.11`–`v0.1.26` | Eduroam/KU Leuven Campus Stealth Mode (`PortmapperConfig::Disabled`, port 53 diagnostics, TLS 443 relay), Onboarding Wizard & Connection Doctor, scarcity replication & SSD wear defense, strict immutability, emergency quarantine, offline-first preloaded `FsStore`, multi-network DB isolation, HTTPS rendezvous discovery, NSIS in-place auto-updater with GitHub redirect fallback, VULN-01–VULN-14 security audit remediations. |
-| **Discovery, Anchor & Reliability** | 56–78 | `v0.1.27`–`v0.1.48` | Zero-domain `--no-relay` anchor defaults, Iroh 1.4 EU relay migration (`euc1-1.relay.n0.iroh.link`), multiplexed `CatalogSyncHandler`, LAN UDP broadcast (suppressed on Campus), physical disk blob sync & orphan pruning, Ed25519-signed deletion tombstones, SQLite WAL truncation, 3-way battery mode (`pause`/`eco`/`normal`), native Downloads/Save As/Open-with-system, chunked `readFileBytes`, Settings restructure. |
-| **Public Safety Hardening (Iterations 1–9)** | 79–90 | `v0.1.49`–`v0.1.60` | Least-privilege Tauri capabilities (removed unused `shell`/`fs` plugins, `"main"`-only scope), Windows MotW (`Zone.Identifier`), RTLO/Bidi/trailing-dot path rejection, strict open-file allowlist & positive magic-byte checks, zero-trust `auto_host_public_files` guard, local `blocked_blobs` blocklist + UI, bounded P2P sync rate limiting & concurrency semaphore, fail-closed Campus stealth & Privacy Shield relay mode, Sybil-resistant pinned & canonical vote immunity, `SecurityDetailsModal`, BLAKE3 poison guard, mobile hotspot throttling, magic-byte lossless JPEG/PNG EXIF stripping (multi-scan & post-EOI), actual-byte ZIP bomb guards, strict CSP + `on_navigation` guard + hardened `MarkdownEditor`, repo-pinned updater & dialog-approved IPC path scoping, network-scoped tombstones/receipts/vouchers (`AUDIT-01`–`AUDIT-21`). |
-
----
-
-## Architecture & Constraints
-
-| Layer | Choice | Constraint |
-|---|---|---|
-| App shell | Tauri v2 (Rust + WebView) | Idle RAM ≤ 120 MB; least-privilege capabilities |
-| P2P transport & storage | `iroh` 1.4, `iroh-blobs` 0.104, `iroh-relay` 1.4, `iroh-tickets` 1.0 | QUIC; TLS 443 relay fallback (`euc1-1.relay.n0.iroh.link`); `PortmapperConfig::Disabled` |
-| Local state | `rusqlite` 0.31 (bundled SQLite, WAL mode) | Per-network DB isolation + periodic WAL truncation |
-| Frontend | React 18 + TypeScript + Vite + Tailwind CSS | Strict DOMPurify; PDF.js (`isEvalSupported: false`, `enableXfa: false`) |
-| Anchor daemon | `src-tauri/src/bin/anchor.rs` + Docker | Full mirror; `--no-relay` default for zero-domain VPS |
-
----
-
-## Project File Map
-
-```text
-p2pstud/
-├── .agent/
-│   ├── rules/
-│   │   ├── 00-core-invariants.md   → Always-on exclusions, versioning, Campus Stealth & Public Safety
-│   │   ├── rust-backend.md         → Scoped Rust async/security/gate rules
-│   │   └── frontend-react.md       → Scoped React/IPC/viewer/gate rules
-│   └── workflows/
-│       ├── verify-and-bump.md      → Build/test gates + 3-manifest version bump
-│       └── scoped-audit.md         → 3-thread audit workflow
-├── .github/
-│   ├── dependabot.yml
-│   └── workflows/
-│       └── build.yml               → Multi-platform build, test & release matrix
-├── docs/
-│   ├── KULEUVEN_AUTH_SPEC.md       → Phase 3 deferred institutional auth spec
-│   ├── SECURITY_AUDIT_REPORT_v0.1.58.md → Full v0.1.58 security audit findings (AUDIT-01–AUDIT-21)
-│   └── archive/                    → Resolved historical reports (excluded from default context)
-├── docker/
-│   ├── Dockerfile
-│   ├── docker-compose.yml
-│   ├── p2pstud-anchor.service
-│   └── .env.example
-├── src-tauri/
-│   ├── Cargo.toml
-│   ├── tauri.conf.json
-│   ├── capabilities/
-│   │   └── default.json            → Least-privilege Tauri v2 capabilities
-│   ├── src/
-│   │   ├── main.rs                 → Binary entrypoint
-│   │   ├── lib.rs                  → Tauri builder, tray, IPC handler registration
-│   │   ├── bin/
-│   │   │   └── anchor.rs           → Headless anchor daemon binary
-│   │   ├── p2p/
-│   │   │   ├── mod.rs
-│   │   │   ├── anchor_voucher.rs   → Bilateral seeding receipts & anchor vouchers
-│   │   │   ├── bandwidth.rs        → Live upload/download rate tracking
-│   │   │   ├── engine.rs           → Iroh node lifecycle & relay/stealth config
-│   │   │   ├── identity.rs         → Ed25519 SecretKey persistence (0o600 / ACL)
-│   │   │   ├── lan_discovery.rs    → Local LAN/loopback UDP discovery (suppressed on Campus)
-│   │   │   ├── network_profile.rs  → Eduroam/campus/hotspot detection & battery mode
-│   │   │   ├── relay.rs            → EU relay (`euc1-1.relay.n0.iroh.link`) helpers
-│   │   │   ├── rendezvous.rs       → HTTPS port 443 zero-config peer discovery
-│   │   │   └── sync.rs             → Multiplexed QUIC catalog sync, tombstones & rate limiter
-│   │   ├── storage/
-│   │   │   ├── mod.rs
-│   │   │   ├── blob_tracker.rs     → Catalog CRUD, voting, quarantine, blocklist
-│   │   │   ├── db.rs               → SQLite pool, migrations, WAL truncation, multi-network DBs
-│   │   │   ├── eviction.rs         → Abundance-first LRU eviction worker (90%→80%)
-│   │   │   ├── hosting_worker.rs   → Zero-trust guarded swarm auto-fill worker
-│   │   │   ├── metadata_stripper.rs→ Lossless JPEG/PNG EXIF & metadata stripper
-│   │   │   ├── path_utils.rs       → `safe_join`, RTLO/Bidi rejection, path redaction
-│   │   │   ├── pruning.rs          → 5-year decay & 2-year dead-file purge
-│   │   │   └── scarcity.rs         → Scarcity replication, eco battery mode & SSD budget
-│   │   └── commands/
-│   │       ├── mod.rs
-│   │       ├── backup_cmds.rs      → Backup/restore & GitHub Releases updater
-│   │       ├── diagnostic_cmds.rs  → Connection Doctor diagnostics
-│   │       ├── file_cmds.rs        → Upload, chunked read, ZIP import, MotW export, blocklist
-│   │       ├── peer_cmds.rs        → Node ID/ticket, peer dial, rendezvous, refresh
-│   │       └── storage_cmds.rs     → Storage stats, quota, settings, DB management
-│   └── tests/                      → Rust integration tests
-└── src/                            → Frontend (React 18 + TypeScript + Tailwind)
-    ├── main.tsx
-    ├── App.tsx
-    ├── types.ts
-    ├── components/
-    │   ├── ImportingBanner.tsx
-    │   ├── OfflineBanner.tsx
-    │   ├── SoleSeedBanner.tsx
-    │   ├── Explorer/
-    │   │   ├── Breadcrumbs.tsx
-    │   │   ├── FileRow.tsx
-    │   │   ├── FileTree.tsx
-    │   │   ├── UploadQueueDrawer.tsx
-    │   │   └── ZipImportModal.tsx
-    │   ├── Footer/
-    │   │   └── TelemetryBar.tsx
-    │   ├── Modals/
-    │   │   └── SecurityDetailsModal.tsx
-    │   ├── Onboarding/
-    │   │   ├── ConnectionDoctor.tsx
-    │   │   ├── CredentialsStep.tsx
-    │   │   ├── OnboardingAdvanced.tsx
-    │   │   ├── OnboardingSimple.tsx
-    │   │   └── OnboardingWizard.tsx
-    │   ├── Settings/
-    │   │   ├── BackupSettings.tsx
-    │   │   ├── BandwidthSettings.tsx
-    │   │   ├── CacheSlider.tsx
-    │   │   └── NetworkSettings.tsx
-    │   └── Viewers/
-    │       ├── MarkdownEditor.tsx
-    │       └── PdfViewer.tsx
-    ├── hooks/
-    │   ├── useConnectionStatus.ts
-    │   ├── useInterval.ts
-    │   ├── usePeerStatus.ts
-    │   └── useStorageStats.ts
-    ├── utils/
-    │   ├── nodeId.ts
-    │   └── readFileBytes.ts
-    └── __tests__/                  → Vitest component & utility tests
-```
+| Path | Purpose |
+|---|---|
+| `.agents/rules/` | Always-on invariants & glob-scoped Rust/Frontend rules |
+| `.agents/skills/` | On-demand runbooks & slash commands (`/verify-and-bump`, `/scoped-audit`) |
+| `src-tauri/src/p2p/` | Iroh engine, identity, relay, rendezvous, LAN discovery, network profile, sync, bandwidth |
+| `src-tauri/src/storage/` | SQLite DB, blob tracker, eviction, scarcity, hosting worker, metadata stripper, path utils, pruning |
+| `src-tauri/src/commands/` | Tauri IPC commands (files, peers, storage, backups/updater, diagnostics) |
+| `src-tauri/src/bin/anchor.rs` | Headless anchor daemon (+ `docker/` deployment configs) |
+| `src/` | React 19 + TypeScript + Vite 6 + Tailwind v4 UI (`Explorer/`, `Viewers/`, `Modals/`, `Onboarding/`, `Settings/`, `Footer/`, `ui/`) |
+| `docs/` | Deferred Phase 3 spec & dated security audit reports (`docs/archive/` excluded from default context) |
+| `.github/workflows/build.yml` | SHA-pinned multi-platform CI & release workflow |
