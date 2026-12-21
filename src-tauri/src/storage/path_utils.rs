@@ -790,6 +790,17 @@ fn create_contained_file_inner(
     let file = root_dir.open_with(&rel, &opts).map_err(|e| {
         anyhow::anyhow!("failed to create contained file '{}': {e}", rel.display())
     })?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use cap_std::fs::PermissionsExt;
+        file.set_permissions(cap_std::fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to tighten permissions on contained file '{}': {e}",
+                    rel.display()
+                )
+            })?;
+    }
     Ok((file, rel))
 }
 
@@ -1371,5 +1382,30 @@ mod tests {
             assert_eq!(std::fs::read(&secret).unwrap(), b"original");
             assert!(!outside_tmp.path().join("pwn.txt").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_contained_file_tightens_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_tmp = TempDir::new().unwrap();
+        let existing = root_tmp.path().join("secret.bak");
+        std::fs::write(&existing, b"old-data").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let root_dir = open_contained_dir(root_tmp.path()).unwrap();
+        let (file, _) = create_private_contained_file(&root_dir, "secret.bak", 0o600).unwrap();
+        drop(file);
+
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "truncating an existing file via create_private_contained_file must tighten mode to 0600"
+        );
     }
 }

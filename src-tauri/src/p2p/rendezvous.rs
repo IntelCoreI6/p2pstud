@@ -15,7 +15,7 @@ use chacha20poly1305::{
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::p2p::sync::{sync_catalog_with_peer_if_due, PeerSyncOutcome};
 use crate::storage::db::Database;
@@ -226,20 +226,21 @@ impl RendezvousAnnouncement {
 /// Keyed by a domain-separated BLAKE3 digest so the plaintext passphrase is never retained
 /// in static memory, serialized with a single-flight mutex to avoid duplicate 64 MiB Argon2id
 /// allocations on concurrent cache misses, and zeroizes replaced master keys.
-fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
+fn derive_swarm_master_key(secret: &str) -> Zeroizing<[u8; 32]> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+    type CachedMasterKey = ([u8; 32], Zeroizing<[u8; 32]>);
+    static CACHE: Mutex<Option<CachedMasterKey>> = Mutex::new(None);
     static DERIVE_GUARD: Mutex<()> = Mutex::new(());
 
     let clean = secret.trim();
     if clean.is_empty() {
-        return blake3::derive_key("p2pstud-open-master-v3", b"open");
+        return Zeroizing::new(blake3::derive_key("p2pstud-open-master-v3", b"open"));
     }
     let cache_id = blake3::derive_key("p2pstud-swarm-cache-id-v3", clean.as_bytes());
     if let Ok(guard) = CACHE.lock() {
         if let Some((cached_id, key)) = guard.as_ref() {
             if *cached_id == cache_id {
-                return *key;
+                return key.clone();
             }
         }
     }
@@ -248,42 +249,37 @@ fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     if let Ok(guard) = CACHE.lock() {
         if let Some((cached_id, key)) = guard.as_ref() {
             if *cached_id == cache_id {
-                return *key;
+                return key.clone();
             }
         }
     }
 
     let params = argon2::Params::new(65_536, 3, 4, Some(32)).expect("valid argon2 params");
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut master = [0u8; 32];
-    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut master)
+    let mut master = Zeroizing::new([0u8; 32]);
+    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut *master)
         .expect("argon2id derivation");
     if let Ok(mut guard) = CACHE.lock() {
-        if let Some((_, mut prev_key)) = guard.take() {
-            prev_key.zeroize();
-        }
-        *guard = Some((cache_id, master));
+        *guard = Some((cache_id, master.clone()));
     }
     master
 }
 
 /// Async-safe wrapper around `derive_rendezvous_topic` that offloads private Argon2id derivation
-/// to Tokio's blocking thread pool.
-pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> String {
+/// to Tokio's blocking thread pool. Fails closed on join error instead of falling back to open swarm.
+pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> Result<String> {
     if swarm_secret.trim().is_empty() {
-        return derive_rendezvous_topic("");
+        return Ok(derive_rendezvous_topic(""));
     }
     tokio::task::spawn_blocking(move || derive_rendezvous_topic(&swarm_secret))
         .await
-        .unwrap_or_else(|_| derive_rendezvous_topic(""))
+        .map_err(|e| anyhow::anyhow!("rendezvous topic derivation task failed: {e}"))
 }
 
 /// Derive the XChaCha20Poly1305 AEAD key from the cached Argon2id swarm master key.
 fn derive_ticket_key(secret: &str) -> Zeroizing<[u8; 32]> {
-    let mut master = derive_swarm_master_key(secret);
-    let key = Zeroizing::new(blake3::derive_key("p2pstud-ticket-aead-v3", &master));
-    master.zeroize();
-    key
+    let master = derive_swarm_master_key(secret);
+    Zeroizing::new(blake3::derive_key("p2pstud-ticket-aead-v3", &*master))
 }
 
 /// Build length-prefixed Associated Data (AAD) binding the channel (`lan` vs `rendezvous`)
@@ -373,7 +369,7 @@ pub fn derive_rendezvous_topic(swarm_secret: &str) -> String {
         *iroh_blobs::Hash::new(b"p2pstud-open-swarm-topic-v1").as_bytes()
     } else {
         let master = derive_swarm_master_key(clean);
-        blake3::derive_key("p2pstud-private-topic-v3", &master)
+        blake3::derive_key("p2pstud-private-topic-v3", &*master)
     };
     let hex = hex::encode(bytes);
     // Valid topic name for HTTPS rendezvous: alphanumeric with prefix

@@ -350,9 +350,19 @@ pub(crate) async fn restore_app_backup_impl(
                         ),
                     ) {
                         #[cfg(windows)]
-                        let _ = crate::p2p::identity::restrict_file_to_current_user(
+                        if let Err(e) = crate::p2p::identity::restrict_file_to_current_user(
                             &parent.join(&bak_name),
-                        );
+                        ) {
+                            drop(dst);
+                            let _ = crate::storage::path_utils::remove_contained_file(
+                                &db_dir_cap,
+                                &bak_name,
+                            );
+                            return Err(sanitize_ipc_error(
+                                "Restrict backup database permissions",
+                                e,
+                            ));
+                        }
                         if std::io::copy(&mut src, &mut dst).is_err() {
                             drop(dst);
                             let _ = crate::storage::path_utils::remove_contained_file(
@@ -1961,7 +1971,13 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
              }"
         };
 
-        let spawn_res = std::process::Command::new("powershell.exe")
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let powershell_exe = std::path::PathBuf::from(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let spawn_res = std::process::Command::new(&powershell_exe)
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-Command")
