@@ -2599,26 +2599,108 @@ pub fn check_folder_empty(db: &Database, virtual_path: &str) -> Result<()> {
 
 /// Create and persist a virtual folder, along with its parent segments.
 pub fn create_virtual_folder(db: &Database, virtual_path: &str) -> Result<()> {
+    create_virtual_folder_with_limits(db, virtual_path, None, None, None)
+}
+
+/// Atomically create and persist a virtual folder and any missing parent segments
+/// inside a single SQLite transaction, optionally recording `owner_node_id` and
+/// enforcing global (`max_total`) and per-peer (`max_per_peer`) folder quotas.
+pub fn create_virtual_folder_with_limits(
+    db: &Database,
+    virtual_path: &str,
+    owner_node_id: Option<&str>,
+    max_total: Option<usize>,
+    max_per_peer: Option<usize>,
+) -> Result<()> {
     let clean = crate::storage::path_utils::sanitize_virtual_path(virtual_path)?;
     let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return Ok(());
     }
 
-    let conn = db.lock();
-    let now = now_unix();
-    let mut current = String::new();
+    let canonical_owner: Option<String> = owner_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::storage::db::to_canonical_node_id);
 
+    if max_per_peer.is_some() && canonical_owner.is_none() {
+        anyhow::bail!("owner_node_id is required when enforcing per-peer virtual folder quota");
+    }
+
+    let mut prefixes = Vec::with_capacity(parts.len());
+    let mut current = String::new();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             current.push('/');
         }
         current.push_str(part);
-        conn.execute(
-            "INSERT OR IGNORE INTO virtual_folders (path, created_at) VALUES (?1, ?2)",
-            params![current, now],
-        )?;
+        prefixes.push(current.clone());
     }
+
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let now = now_unix();
+
+    let mut missing_prefixes = Vec::with_capacity(prefixes.len());
+    for prefix in &prefixes {
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM virtual_folders WHERE path = ?1",
+                params![prefix],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            missing_prefixes.push(prefix.as_str());
+        }
+    }
+
+    if missing_prefixes.is_empty() {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    if let Some(total_cap) = max_total {
+        let current_total: usize = tx
+            .query_row("SELECT COUNT(*) FROM virtual_folders", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
+        if current_total.saturating_add(missing_prefixes.len()) > total_cap {
+            anyhow::bail!(
+                "Virtual folder global limit ({total_cap}) would be exceeded (current={current_total}, adding={})",
+                missing_prefixes.len()
+            );
+        }
+    }
+
+    if let (Some(peer_cap), Some(owner)) = (max_per_peer, canonical_owner.as_deref()) {
+        let current_peer_count: usize = tx
+            .query_row(
+                "SELECT COUNT(*) FROM virtual_folders WHERE owner_node_id = ?1",
+                params![owner],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as usize;
+        if current_peer_count.saturating_add(missing_prefixes.len()) > peer_cap {
+            anyhow::bail!(
+                "Per-peer virtual folder quota ({peer_cap}) would be exceeded (current={current_peer_count}, adding={})",
+                missing_prefixes.len()
+            );
+        }
+    }
+
+    {
+        let mut insert_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for prefix in missing_prefixes {
+            insert_stmt.execute(params![prefix, now, canonical_owner.as_deref()])?;
+        }
+    }
+
+    tx.commit()?;
     Ok(())
 }
 
@@ -2634,10 +2716,77 @@ pub fn list_virtual_folders(db: &Database) -> Result<Vec<String>> {
     Ok(folders)
 }
 
-/// Delete an empty virtual folder and any empty subfolders from persistence.
+/// Delete an empty virtual folder and any empty subfolders from persistence (local user action).
+/// Legacy rows with `owner_node_id IS NULL` remain deletable locally.
 pub fn delete_virtual_folder(db: &Database, virtual_path: &str) -> Result<()> {
     check_folder_empty(db, virtual_path)?;
     delete_virtual_folder_cascade(db, virtual_path)
+}
+
+/// Atomically delete an empty virtual folder and its subfolders only if `sender_peer_id`
+/// owns the target folder and every matching subfolder. Legacy rows without an owner
+/// (`owner_node_id IS NULL`) are rejected for remote deletion.
+pub fn delete_virtual_folder_for_owner(
+    db: &Database,
+    virtual_path: &str,
+    sender_peer_id: &str,
+) -> Result<()> {
+    let clean = crate::storage::path_utils::sanitize_virtual_path(virtual_path)?;
+    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+
+    let file_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
+        params![clean, subfolder_prefix],
+        |r| r.get(0),
+    )?;
+    if file_count > 0 {
+        anyhow::bail!("Cannot delete a folder that still contains files. Remove all files first.");
+    }
+
+    let matching_rows: Vec<(String, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT path, owner_node_id FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+        )?;
+        let rows = stmt.query_map(params![clean, subfolder_prefix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out
+    };
+
+    if matching_rows.is_empty() {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    for (row_path, owner_opt) in &matching_rows {
+        let is_owner = owner_opt
+            .as_deref()
+            .filter(|o| !o.trim().is_empty())
+            .map(|o| crate::storage::db::is_matching_node_id(o, sender_peer_id))
+            .unwrap_or(false);
+        if !is_owner {
+            anyhow::bail!(
+                "Refusing to delete virtual folder '{}': '{}' is not owned by sender",
+                clean,
+                row_path
+            );
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+        params![clean, subfolder_prefix],
+    )?;
+
+    tx.commit()?;
+    Ok(())
 }
 
 /// Unconditionally remove a virtual folder and any of its child subfolders from the virtual_folders index.
@@ -4915,6 +5064,78 @@ mod tests {
             now + SENDER_CATALOG_WINDOW_SECS,
             false
         ));
+    }
+
+    #[test]
+    fn virtual_folder_atomic_quotas_and_ownership_checks() {
+        let (_dir, db) = make_db();
+        let peer_a = iroh::SecretKey::generate().public().to_string();
+        let peer_b = iroh::SecretKey::generate().public().to_string();
+
+        // 1. Atomic global cap: 2 existing rows, cap = 3 -> adding 2-segment path must fail atomically
+        create_virtual_folder_with_limits(&db, "RootA/Sub1", Some(&peer_a), Some(3), Some(10))
+            .unwrap();
+        assert_eq!(list_virtual_folders(&db).unwrap().len(), 2);
+
+        let err = create_virtual_folder_with_limits(
+            &db,
+            "RootB/Sub2",
+            Some(&peer_b),
+            Some(3),
+            Some(10),
+        )
+        .expect_err("multi-segment insert exceeding global cap must fail atomically");
+        assert!(err.to_string().contains("global limit"));
+        assert_eq!(
+            list_virtual_folders(&db).unwrap().len(),
+            2,
+            "no partial prefix rows may be inserted on cap rejection"
+        );
+
+        // 2. Per-peer quota enforcement + idempotent re-creation
+        create_virtual_folder_with_limits(&db, "RootA/Sub2", Some(&peer_a), Some(100), Some(3))
+            .unwrap();
+        assert_eq!(list_virtual_folders(&db).unwrap().len(), 3);
+        // Re-creating an existing folder does not consume additional quota
+        create_virtual_folder_with_limits(&db, "RootA/Sub2", Some(&peer_a), Some(100), Some(3))
+            .unwrap();
+        // 4th folder for peer_a is rejected
+        let err = create_virtual_folder_with_limits(
+            &db,
+            "RootA/Sub3",
+            Some(&peer_a),
+            Some(100),
+            Some(3),
+        )
+        .expect_err("peer exceeding per-peer quota must be rejected");
+        assert!(err.to_string().contains("Per-peer"));
+        // peer_b still has its own quota and can create under shared parent RootA
+        create_virtual_folder_with_limits(&db, "RootA/PeerBSub", Some(&peer_b), Some(100), Some(3))
+            .unwrap();
+
+        // 3. Owner-checked deletion:
+        // peer_a cannot delete RootA because it has subfolder RootA/PeerBSub owned by peer_b
+        assert!(delete_virtual_folder_for_owner(&db, "RootA", &peer_a).is_err());
+        assert!(list_virtual_folders(&db).unwrap().contains(&"RootA/PeerBSub".to_string()));
+
+        // peer_b cannot delete peer_a's folder
+        assert!(delete_virtual_folder_for_owner(&db, "RootA/Sub2", &peer_b).is_err());
+
+        // peer_a can delete its own empty folder (even with case/whitespace variant of node ID)
+        delete_virtual_folder_for_owner(
+            &db,
+            "RootA/Sub2",
+            &format!("  {}  ", peer_a.to_ascii_uppercase()),
+        )
+        .unwrap();
+        assert!(!list_virtual_folders(&db).unwrap().contains(&"RootA/Sub2".to_string()));
+
+        // 4. Legacy NULL-owner row: rejected remotely, allowed locally
+        create_virtual_folder(&db, "LegacyFolder").unwrap();
+        assert!(delete_virtual_folder_for_owner(&db, "LegacyFolder", &peer_a).is_err());
+        assert!(list_virtual_folders(&db).unwrap().contains(&"LegacyFolder".to_string()));
+        delete_virtual_folder(&db, "LegacyFolder").unwrap();
+        assert!(!list_virtual_folders(&db).unwrap().contains(&"LegacyFolder".to_string()));
     }
 
     #[test]

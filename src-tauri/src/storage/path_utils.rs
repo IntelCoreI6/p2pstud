@@ -329,11 +329,23 @@ pub const BIDI_CONTROL_CHARS: &[char] = &[
     '\u{061C}',                                                 // ALM
 ];
 
+/// Maximum allowed Unicode character length for a sanitized virtual path.
+pub const MAX_VIRTUAL_PATH_CHARS: usize = 256;
+
+/// Maximum allowed directory nesting depth (number of `/` segments) for a virtual path.
+pub const MAX_VIRTUAL_PATH_DEPTH: usize = 16;
+
 /// Validate and sanitize a virtual workspace path/filename.
 /// Ensures the path is strictly relative, normalized with forward slashes `/`,
-/// does not contain directory traversal (`..`), null bytes, Windows drive prefixes,
-/// reserved device names, bidirectional overrides, or invalid filename characters.
+/// bounded in total length and segment depth, and does not contain directory
+/// traversal (`..`), null bytes, Windows drive prefixes, reserved device names,
+/// bidirectional overrides, or invalid filename characters.
 pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
+    // Early raw byte bound to avoid allocating/normalizing multi-MiB hostile inputs.
+    if raw.len() > MAX_VIRTUAL_PATH_CHARS * 8 {
+        bail!("virtual path exceeds maximum length of {MAX_VIRTUAL_PATH_CHARS} characters");
+    }
+
     let nfc_raw: String = raw.nfc().collect();
 
     if nfc_raw.contains('\0') {
@@ -370,6 +382,9 @@ pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
     if parts.is_empty() {
         bail!("path contains no valid components");
     }
+    if parts.len() > MAX_VIRTUAL_PATH_DEPTH {
+        bail!("virtual path exceeds maximum depth of {MAX_VIRTUAL_PATH_DEPTH} segments");
+    }
 
     const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
 
@@ -397,7 +412,12 @@ pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
         clean_parts.push(seg);
     }
 
-    Ok(clean_parts.join("/"))
+    let sanitized = clean_parts.join("/");
+    if sanitized.chars().count() > MAX_VIRTUAL_PATH_CHARS {
+        bail!("virtual path exceeds maximum length of {MAX_VIRTUAL_PATH_CHARS} characters");
+    }
+
+    Ok(sanitized)
 }
 
 /// Normalize and validate a virtual file path component for cross-platform safety.
@@ -1071,6 +1091,39 @@ mod tests {
                 "safe_join_new must reject dangling symlink pointing outside base"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_virtual_path_enforces_depth_and_length_limits() {
+        // Exactly MAX_VIRTUAL_PATH_DEPTH segments is allowed
+        let exact_depth = (0..MAX_VIRTUAL_PATH_DEPTH)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert_eq!(sanitize_virtual_path(&exact_depth).unwrap(), exact_depth);
+
+        // Exceeding MAX_VIRTUAL_PATH_DEPTH segments is rejected
+        let too_deep = (0..=MAX_VIRTUAL_PATH_DEPTH)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(
+            sanitize_virtual_path(&too_deep).is_err(),
+            "path with {} segments must be rejected",
+            MAX_VIRTUAL_PATH_DEPTH + 1
+        );
+
+        // Exactly MAX_VIRTUAL_PATH_CHARS characters is allowed
+        let exact_len = "a".repeat(MAX_VIRTUAL_PATH_CHARS);
+        assert_eq!(sanitize_virtual_path(&exact_len).unwrap(), exact_len);
+
+        // Exceeding MAX_VIRTUAL_PATH_CHARS characters is rejected
+        let too_long = "a".repeat(MAX_VIRTUAL_PATH_CHARS + 1);
+        assert!(sanitize_virtual_path(&too_long).is_err());
+
+        // Huge hostile payload is rejected
+        let huge = "a/".repeat(20_000);
+        assert!(sanitize_virtual_path(&huge).is_err());
     }
 
     #[test]
