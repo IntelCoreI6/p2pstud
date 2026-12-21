@@ -337,6 +337,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
 
     // SECURITY (AUDIT-28): Reject remote tombstones with future timestamps (> now + 300s)
     // to prevent i64::MAX tombstone eclipse attacks, and cap remote tombstones per signer.
+    let mut has_same_owner_tombstone = false;
     if !is_local_origin {
         let now = now_unix();
         if tombstone.deleted_at > now.saturating_add(300) {
@@ -352,7 +353,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
             let conn = db.lock();
             let count: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM deleted_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1",
+                    "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
                     params![canon_owner],
                     |r| r.get(0),
                 )
@@ -377,6 +378,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                 );
                 return Ok(false);
             }
+            has_same_owner_tombstone = true;
         }
         if existing_tombstone_owner.is_none() && owner_tombstone_count >= 200 {
             tracing::warn!(
@@ -388,70 +390,91 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
     }
 
     // 2. For remote tombstones, require the blob to exist locally with a matching non-null owner
-    // and not be locally pinned. Rejecting remote tombstones for unknown hashes prevents an
-    // attacker from preemptively censoring another owner's future upload without allowing
-    // unauthenticated catalog messages to erase signed tombstones.
+    // and not be locally pinned (unless updating an existing verified tombstone from the same
+    // owner whose local_blobs row was already removed). Rejecting remote tombstones for unknown
+    // hashes prevents an attacker from preemptively censoring another owner's future upload
+    // without allowing unauthenticated catalog messages to erase signed tombstones.
     let mut had_local_blob = false;
     if !is_local_origin {
-        let Some(existing) = get_blob(db, &tombstone.hash)? else {
+        if let Some(existing) = get_blob(db, &tombstone.hash)? {
+            had_local_blob = true;
+            if existing.is_pinned {
+                tracing::warn!(
+                    hash = %tombstone.hash,
+                    signer = %tombstone.owner_node_id,
+                    "Rejected remote deletion tombstone: blob is locally pinned"
+                );
+                return Ok(false);
+            }
+            match existing.owner_node_id {
+                Some(ref known_owner) => {
+                    if !crate::storage::db::is_matching_node_id(known_owner, &tombstone.owner_node_id) {
+                        tracing::warn!(
+                            hash = %tombstone.hash,
+                            known_owner = %known_owner,
+                            signer = %tombstone.owner_node_id,
+                            "Rejected deletion tombstone: signer is not the registered owner of this file"
+                        );
+                        return Ok(false);
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        hash = %tombstone.hash,
+                        signer = %tombstone.owner_node_id,
+                        "Rejected remote deletion tombstone: blob has no registered owner"
+                    );
+                    return Ok(false);
+                }
+            }
+        } else if !has_same_owner_tombstone {
             tracing::debug!(
                 hash = %tombstone.hash,
                 signer = %tombstone.owner_node_id,
                 "Rejected remote deletion tombstone: blob is not known in local catalog"
             );
             return Ok(false);
-        };
-        had_local_blob = true;
-        if existing.is_pinned {
-            tracing::warn!(
-                hash = %tombstone.hash,
-                signer = %tombstone.owner_node_id,
-                "Rejected remote deletion tombstone: blob is locally pinned"
-            );
-            return Ok(false);
-        }
-        match existing.owner_node_id {
-            Some(ref known_owner) => {
-                if !crate::storage::db::is_matching_node_id(known_owner, &tombstone.owner_node_id) {
-                    tracing::warn!(
-                        hash = %tombstone.hash,
-                        known_owner = %known_owner,
-                        signer = %tombstone.owner_node_id,
-                        "Rejected deletion tombstone: signer is not the registered owner of this file"
-                    );
-                    return Ok(false);
-                }
-            }
-            None => {
-                tracing::warn!(
-                    hash = %tombstone.hash,
-                    signer = %tombstone.owner_node_id,
-                    "Rejected remote deletion tombstone: blob has no registered owner"
-                );
-                return Ok(false);
-            }
         }
     }
 
     // 3. Persist verified tombstone in SQLite (keep deleted_at and signature atomic;
-    // never overwrite an existing tombstone with a mismatched timestamp/signature pair).
+    // never let a remote tombstone overwrite another owner's tombstone or downgrade a newer signature).
     {
         let conn = db.lock();
-        conn.execute(
-            "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-             VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(hash) DO UPDATE SET
-                 owner_node_id = excluded.owner_node_id,
-                 deleted_at    = excluded.deleted_at,
-                 signature     = excluded.signature
-             WHERE excluded.deleted_at > deleted_blobs.deleted_at",
-            params![
-                tombstone.hash,
-                canon_owner,
-                tombstone.deleted_at,
-                tombstone.signature.to_ascii_lowercase(),
-            ],
-        )?;
+        if is_local_origin {
+            conn.execute(
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(hash) DO UPDATE SET
+                     owner_node_id = excluded.owner_node_id,
+                     deleted_at    = excluded.deleted_at,
+                     signature     = excluded.signature
+                 WHERE excluded.deleted_at > deleted_blobs.deleted_at
+                    OR deleted_blobs.owner_node_id != excluded.owner_node_id",
+                params![
+                    tombstone.hash,
+                    canon_owner,
+                    tombstone.deleted_at,
+                    tombstone.signature.to_ascii_lowercase(),
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(hash) DO UPDATE SET
+                     deleted_at = excluded.deleted_at,
+                     signature  = excluded.signature
+                 WHERE deleted_blobs.owner_node_id = excluded.owner_node_id
+                   AND excluded.deleted_at > deleted_blobs.deleted_at",
+                params![
+                    tombstone.hash,
+                    canon_owner,
+                    tombstone.deleted_at,
+                    tombstone.signature.to_ascii_lowercase(),
+                ],
+            )?;
+        }
     }
 
     // 4. Remove blob metadata from local_blobs tracker
@@ -1669,7 +1692,7 @@ pub fn ingest_remote_tombstones_batch(
             if existing_tombstone_owner.is_none() {
                 let owner_tombstone_count: i64 = tx
                     .prepare_cached(
-                        "SELECT COUNT(*) FROM deleted_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1",
+                        "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
                     )?
                     .query_row(params![canon_owner], |r| r.get(0))
                     .unwrap_or(0);
@@ -1683,61 +1706,64 @@ pub fn ingest_remote_tombstones_batch(
             }
 
             // Check local blob existence, pinned immunity, and owner authorization (AUDIT-01).
-            // Rejecting remote tombstones for unknown hashes prevents preemptive non-owner censorship.
+            // Rejecting remote tombstones for unknown hashes prevents preemptive non-owner censorship,
+            // while still permitting same-owner refreshes of an already-recorded tombstone.
             let existing: Option<(i64, Option<String>)> = tx
                 .prepare_cached("SELECT is_pinned, owner_node_id FROM local_blobs WHERE hash = ?1")?
                 .query_row(params![t.hash], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
 
-            let Some((is_pinned_int, existing_owner)) = existing else {
+            let mut had_local_blob = false;
+            if let Some((is_pinned_int, existing_owner)) = existing {
+                had_local_blob = true;
+                if is_pinned_int != 0 {
+                    tracing::warn!(
+                        hash = %t.hash,
+                        signer = %canon_owner,
+                        "Rejected remote deletion tombstone: blob is locally pinned"
+                    );
+                    continue;
+                }
+                match existing_owner {
+                    Some(ref known_owner) => {
+                        if !crate::storage::db::is_matching_node_id(known_owner, &canon_owner) {
+                            tracing::warn!(
+                                hash = %t.hash,
+                                known_owner = %known_owner,
+                                signer = %canon_owner,
+                                "Rejected deletion tombstone: signer is not the registered owner of this file"
+                            );
+                            continue;
+                        }
+                    }
+                    None => {
+                        tracing::warn!(
+                            hash = %t.hash,
+                            signer = %canon_owner,
+                            "Rejected remote deletion tombstone: blob has no registered owner"
+                        );
+                        continue;
+                    }
+                }
+            } else if existing_tombstone_owner.is_none() {
                 tracing::debug!(
                     hash = %t.hash,
                     signer = %canon_owner,
                     "Rejected remote deletion tombstone: blob is not known in local catalog"
                 );
                 continue;
-            };
-
-            let had_local_blob = true;
-            if is_pinned_int != 0 {
-                tracing::warn!(
-                    hash = %t.hash,
-                    signer = %canon_owner,
-                    "Rejected remote deletion tombstone: blob is locally pinned"
-                );
-                continue;
-            }
-            match existing_owner {
-                Some(ref known_owner) => {
-                    if !crate::storage::db::is_matching_node_id(known_owner, &canon_owner) {
-                        tracing::warn!(
-                            hash = %t.hash,
-                            known_owner = %known_owner,
-                            signer = %canon_owner,
-                            "Rejected deletion tombstone: signer is not the registered owner of this file"
-                        );
-                        continue;
-                    }
-                }
-                None => {
-                    tracing::warn!(
-                        hash = %t.hash,
-                        signer = %canon_owner,
-                        "Rejected remote deletion tombstone: blob has no registered owner"
-                    );
-                    continue;
-                }
             }
 
-            // Persist verified tombstone (keep deleted_at and signature atomic)
+            // Persist verified tombstone (keep deleted_at and signature atomic;
+            // never overwrite another owner's tombstone or downgrade a newer signature)
             tx.prepare_cached(
                 "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
                  VALUES(?1, ?2, ?3, ?4)
                  ON CONFLICT(hash) DO UPDATE SET
-                     owner_node_id = excluded.owner_node_id,
-                     deleted_at    = excluded.deleted_at,
-                     signature     = excluded.signature
-                 WHERE excluded.deleted_at > deleted_blobs.deleted_at",
+                     deleted_at = excluded.deleted_at,
+                     signature  = excluded.signature
+                 WHERE deleted_blobs.owner_node_id = excluded.owner_node_id
+                   AND excluded.deleted_at > deleted_blobs.deleted_at",
             )?
             .execute(params![
                 t.hash,
@@ -4946,5 +4972,157 @@ mod tests {
             "501st uncached row in batch must be rejected when legacy mixed-case/padded rows already count toward MAX_UNCACHED_PER_OWNER"
         );
         assert_eq!(count_uncached_rows(&db2), MAX_UNCACHED_PER_OWNER);
+    }
+
+    fn encode_base32_nopad_test(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in bytes {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPHABET[((acc >> bits) & 0x1F) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(ALPHABET[((acc << (5 - bits)) & 0x1F) as usize] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn tombstone_cap_enforced_across_base32_and_uppercase_in_single_and_batch_ingest() {
+        let (_dir, db) = make_db();
+        let now = now_unix();
+
+        // 1. A base32-encoded owner_node_id under the cap verifies and is stored canonically.
+        let fresh_key = iroh::SecretKey::generate();
+        let fresh_pub = fresh_key.public();
+        let fresh_canon = fresh_pub.to_string();
+        let fresh_base32 = encode_base32_nopad_test(fresh_pub.as_bytes());
+        assert_ne!(fresh_canon, fresh_base32);
+        let base32_hash = format!("c{:063x}", 0);
+        upsert_blob(&db, &base32_hash, Some("fresh_b32.pdf"), 1024, false, Some(&fresh_canon))
+            .unwrap();
+        let base32_t = DeletionTombstone::create_signed(
+            base32_hash.clone(),
+            fresh_base32,
+            now,
+            &fresh_key,
+        );
+        assert!(base32_t.verify());
+        assert!(record_deletion_tombstone(&db, &base32_t).unwrap());
+        let stored_fresh = get_tombstone(&db, &base32_hash).unwrap().unwrap();
+        assert_eq!(stored_fresh.owner_node_id, fresh_canon);
+
+        // 2. Fill 200 lowercase-hex tombstones for a peer, then verify 201st base32 and uppercase-hex
+        // tombstones from the same key are rejected by both single and batch ingestion.
+        let peer_key = iroh::SecretKey::generate();
+        let peer_pub = peer_key.public();
+        let peer_canon = peer_pub.to_string();
+        let peer_base32 = encode_base32_nopad_test(peer_pub.as_bytes());
+        let peer_upper = peer_canon.to_ascii_uppercase();
+
+        for i in 0..200usize {
+            let h = format!("d{:063x}", i);
+            upsert_blob(&db, &h, Some(&format!("peer_{i}.pdf")), 1024, false, Some(&peer_canon))
+                .unwrap();
+            let t = DeletionTombstone::create_signed(h, peer_canon.clone(), now, &peer_key);
+            assert!(record_deletion_tombstone(&db, &t).unwrap());
+        }
+
+        let h_201_b32 = format!("d{:063x}", 201);
+        upsert_blob(&db, &h_201_b32, Some("peer_201_b32.pdf"), 1024, false, Some(&peer_canon))
+            .unwrap();
+        let t_201_b32 =
+            DeletionTombstone::create_signed(h_201_b32.clone(), peer_base32, now, &peer_key);
+        assert!(t_201_b32.verify());
+        assert!(
+            !record_deletion_tombstone(&db, &t_201_b32).unwrap(),
+            "201st base32 tombstone from same key must be rejected by record_deletion_tombstone"
+        );
+        let batch_b32 = ingest_remote_tombstones_batch(&db, vec![t_201_b32]).unwrap();
+        assert!(
+            batch_b32.is_empty(),
+            "201st base32 tombstone from same key must be rejected by ingest_remote_tombstones_batch"
+        );
+        assert!(!is_blob_tombstoned(&db, &h_201_b32).unwrap());
+
+        let h_201_upper = format!("d{:063x}", 202);
+        upsert_blob(&db, &h_201_upper, Some("peer_201_upper.pdf"), 1024, false, Some(&peer_canon))
+            .unwrap();
+        let t_201_upper =
+            DeletionTombstone::create_signed(h_201_upper.clone(), peer_upper, now, &peer_key);
+        assert!(
+            !record_deletion_tombstone(&db, &t_201_upper).unwrap(),
+            "201st uppercase-hex tombstone from same key must be rejected by record_deletion_tombstone"
+        );
+        let batch_upper = ingest_remote_tombstones_batch(&db, vec![t_201_upper]).unwrap();
+        assert!(
+            batch_upper.is_empty(),
+            "201st uppercase-hex tombstone from same key must be rejected by ingest_remote_tombstones_batch"
+        );
+        assert!(!is_blob_tombstoned(&db, &h_201_upper).unwrap());
+    }
+
+    #[test]
+    fn tombstone_blocks_newer_cross_owner_overwrite_preserves_same_owner_updates_and_local_override() {
+        let (_dir, db) = make_db();
+        let owner_key = iroh::SecretKey::generate();
+        let owner_id = owner_key.public().to_string();
+        let other_key = iroh::SecretKey::generate();
+        let other_id = other_key.public().to_string();
+
+        let hash = "e111111111111111111111111111111111111111111111111111111111111111";
+        upsert_blob(&db, hash, Some("owner_file.pdf"), 1024, false, Some(&owner_id)).unwrap();
+        let now = now_unix();
+        let owner_t1 =
+            DeletionTombstone::create_signed(hash.to_string(), owner_id.clone(), now - 60, &owner_key);
+        assert!(record_deletion_tombstone(&db, &owner_t1).unwrap());
+
+        // 1. Second peer with a NEWER timestamp must be rejected by both single and batch paths.
+        let other_newer =
+            DeletionTombstone::create_signed(hash.to_string(), other_id.clone(), now, &other_key);
+        assert!(other_newer.verify());
+        assert!(!record_deletion_tombstone(&db, &other_newer).unwrap());
+        assert!(ingest_remote_tombstones_batch(&db, vec![other_newer]).unwrap().is_empty());
+
+        let stored = get_tombstone(&db, hash).unwrap().unwrap();
+        assert_eq!(stored.owner_node_id, owner_id);
+        assert_eq!(stored.deleted_at, now - 60);
+        assert_eq!(stored.signature, owner_t1.signature);
+        assert!(stored.verify());
+
+        // 2. Same owner with a NEWER timestamp updates deleted_at + signature atomically.
+        let owner_t2 =
+            DeletionTombstone::create_signed(hash.to_string(), owner_id.clone(), now - 10, &owner_key);
+        assert!(record_deletion_tombstone(&db, &owner_t2).unwrap());
+        let stored_updated = get_tombstone(&db, hash).unwrap().unwrap();
+        assert_eq!(stored_updated.owner_node_id, owner_id);
+        assert_eq!(stored_updated.deleted_at, now - 10);
+        assert_eq!(stored_updated.signature, owner_t2.signature);
+        assert!(stored_updated.verify());
+
+        // 3. Same owner with an OLDER timestamp must NOT downgrade deleted_at or signature.
+        let owner_older =
+            DeletionTombstone::create_signed(hash.to_string(), owner_id.clone(), now - 120, &owner_key);
+        assert!(record_deletion_tombstone(&db, &owner_older).unwrap());
+        let stored_after_older = get_tombstone(&db, hash).unwrap().unwrap();
+        assert_eq!(stored_after_older.deleted_at, now - 10);
+        assert_eq!(stored_after_older.signature, owner_t2.signature);
+        assert!(stored_after_older.verify());
+
+        // 4. Local-origin deletion still overrides a stale remote tombstone from another owner.
+        let local_override =
+            DeletionTombstone::create_signed(hash.to_string(), other_id.clone(), now - 20, &other_key);
+        assert!(record_deletion_tombstone_local(&db, &local_override).unwrap());
+        let stored_local = get_tombstone(&db, hash).unwrap().unwrap();
+        assert_eq!(stored_local.owner_node_id, other_id);
+        assert_eq!(stored_local.deleted_at, now - 20);
+        assert_eq!(stored_local.signature, local_override.signature);
+        assert!(stored_local.verify());
     }
 }
