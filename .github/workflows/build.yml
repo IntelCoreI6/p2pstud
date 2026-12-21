@@ -69,6 +69,14 @@ jobs:
       - name: Run frontend tests
         run: npm run test -- --run
 
+      - name: Install Rust dependency audit tool (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo install --locked cargo-audit --version 0.23.0
+
+      - name: Audit Rust dependencies for RustSec advisories (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo audit
+
       - name: Run Rust unit and loopback integration tests
         run: cargo test --workspace --features integration
 
