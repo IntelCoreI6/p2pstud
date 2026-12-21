@@ -1002,26 +1002,56 @@ impl CatalogSyncHandler {
                 Ok(None)
             }
             SyncMessage::FolderCreated { path } => {
-                // SECURITY (AUDIT-06, AUDIT-46): Sanitize folder path and cap total virtual folders
+                // SECURITY (AUDIT-06, AUDIT-46): Require authenticated sender, sanitize folder path,
+                // and atomically enforce per-peer and global virtual folder quotas.
                 const MAX_VIRTUAL_FOLDERS: usize = 500;
+                const MAX_VIRTUAL_FOLDERS_PER_PEER: usize = 50;
+                let Some(peer_id) = sender_peer_id else {
+                    tracing::warn!(path = %path, "Rejected FolderCreated without authenticated sender_peer_id");
+                    return Ok(None);
+                };
                 if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
-                    let count = crate::storage::blob_tracker::list_virtual_folders(&self.db)
-                        .map(|v| v.len())
-                        .unwrap_or(MAX_VIRTUAL_FOLDERS);
-                    if count < MAX_VIRTUAL_FOLDERS {
-                        let _ = crate::storage::blob_tracker::create_virtual_folder(&self.db, &clean);
+                    if let Err(e) = crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                        &self.db,
+                        &clean,
+                        Some(peer_id),
+                        Some(MAX_VIRTUAL_FOLDERS),
+                        Some(MAX_VIRTUAL_FOLDERS_PER_PEER),
+                    ) {
+                        tracing::warn!(
+                            path = %clean,
+                            sender = %peer_id,
+                            error = %e,
+                            "Rejected FolderCreated due to quota or validation failure"
+                        );
                     }
                 } else {
-                    tracing::warn!(path = %path, "Rejected FolderCreated with invalid path");
+                    tracing::warn!(path = %path, sender = %peer_id, "Rejected FolderCreated with invalid path");
                 }
                 Ok(None)
             }
             SyncMessage::FolderDeleted { path } => {
-                // SECURITY (AUDIT-06): Sanitize path and enforce check_folder_empty before deletion
+                // SECURITY (AUDIT-06): Require authenticated sender, sanitize path, and enforce
+                // folder emptiness and owner authorization across the folder and all subfolders.
+                let Some(peer_id) = sender_peer_id else {
+                    tracing::warn!(path = %path, "Rejected FolderDeleted without authenticated sender_peer_id");
+                    return Ok(None);
+                };
                 if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
-                    let _ = crate::storage::blob_tracker::delete_virtual_folder(&self.db, &clean);
+                    if let Err(e) = crate::storage::blob_tracker::delete_virtual_folder_for_owner(
+                        &self.db,
+                        &clean,
+                        peer_id,
+                    ) {
+                        tracing::warn!(
+                            path = %clean,
+                            sender = %peer_id,
+                            error = %e,
+                            "Rejected unauthorized or non-empty FolderDeleted"
+                        );
+                    }
                 } else {
-                    tracing::warn!(path = %path, "Rejected FolderDeleted with invalid path");
+                    tracing::warn!(path = %path, sender = %peer_id, "Rejected FolderDeleted with invalid path");
                 }
                 Ok(None)
             }
@@ -4392,6 +4422,213 @@ mod tests {
             Some("original.pdf"),
             "Move must be rejected without creating duplicates when all conflict-resolved candidates are occupied"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_folder_sync_enforces_ownership_quotas_and_depth_limits() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let peer_a = SecretKey::generate().public().to_string();
+        let peer_b = SecretKey::generate().public().to_string();
+
+        // 1. FolderCreated without authenticated sender_peer_id is rejected
+        handler
+            .handle_message(
+                SyncMessage::FolderCreated {
+                    path: "Unauthenticated".to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!crate::storage::blob_tracker::list_virtual_folders(&db)
+            .unwrap()
+            .contains(&"Unauthenticated".to_string()));
+
+        // 2. Peer A creates a folder -> Peer B cannot delete it, unauthenticated cannot delete it,
+        //    but Peer A (owner) can delete it.
+        handler
+            .handle_message(
+                SyncMessage::FolderCreated {
+                    path: "Math/Notes".to_string(),
+                },
+                Some(&peer_a),
+            )
+            .await
+            .unwrap();
+        assert!(crate::storage::blob_tracker::list_virtual_folders(&db)
+            .unwrap()
+            .contains(&"Math/Notes".to_string()));
+
+        handler
+            .handle_message(
+                SyncMessage::FolderDeleted {
+                    path: "Math/Notes".to_string(),
+                },
+                Some(&peer_b),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .contains(&"Math/Notes".to_string()),
+            "non-owner FolderDeleted must be rejected"
+        );
+
+        handler
+            .handle_message(
+                SyncMessage::FolderDeleted {
+                    path: "Math/Notes".to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .contains(&"Math/Notes".to_string()),
+            "unauthenticated FolderDeleted must be rejected"
+        );
+
+        // Legacy folder with owner_node_id IS NULL cannot be deleted remotely
+        crate::storage::blob_tracker::create_virtual_folder(&db, "LegacyDir").unwrap();
+        handler
+            .handle_message(
+                SyncMessage::FolderDeleted {
+                    path: "LegacyDir".to_string(),
+                },
+                Some(&peer_a),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .contains(&"LegacyDir".to_string()),
+            "remote FolderDeleted must reject legacy NULL-owner folder"
+        );
+
+        // Owner FolderDeleted succeeds
+        handler
+            .handle_message(
+                SyncMessage::FolderDeleted {
+                    path: "Math".to_string(),
+                },
+                Some(&peer_a),
+            )
+            .await
+            .unwrap();
+        let after_owner_del = crate::storage::blob_tracker::list_virtual_folders(&db).unwrap();
+        assert!(!after_owner_del.contains(&"Math".to_string()));
+        assert!(!after_owner_del.contains(&"Math/Notes".to_string()));
+
+        // Clean up LegacyDir locally so we have a clean slate for quota tests
+        crate::storage::blob_tracker::delete_virtual_folder(&db, "LegacyDir").unwrap();
+
+        // 3. Deeply nested FolderCreated (>16 segments) is rejected
+        let too_deep = (0..17).map(|i| format!("lvl{i}")).collect::<Vec<_>>().join("/");
+        handler
+            .handle_message(SyncMessage::FolderCreated { path: too_deep }, Some(&peer_a))
+            .await
+            .unwrap();
+        assert!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .is_empty(),
+            "deeply nested FolderCreated must be rejected"
+        );
+
+        // 4. Per-peer quota (50 folders per peer): Peer A fills 50 folders and 51st is rejected
+        for i in 0..50 {
+            handler
+                .handle_message(
+                    SyncMessage::FolderCreated {
+                        path: format!("PeerA_{i:02}"),
+                    },
+                    Some(&peer_a),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .len(),
+            50
+        );
+        handler
+            .handle_message(
+                SyncMessage::FolderCreated {
+                    path: "PeerA_50".to_string(),
+                },
+                Some(&peer_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .len(),
+            50,
+            "single peer must not exceed 50-folder per-peer quota"
+        );
+
+        // 5. Global 500-folder cap is enforced atomically even for multi-segment FolderCreated:
+        //    Fill to 498 rows using distinct peers (9 more peers * 50 = 450 -> wait, 8 peers * 50 + 48 = 448 -> total 498)
+        for p in 0..8 {
+            let peer = SecretKey::generate().public().to_string();
+            for i in 0..50 {
+                handler
+                    .handle_message(
+                        SyncMessage::FolderCreated {
+                            path: format!("P{p}_F{i:02}"),
+                        },
+                        Some(&peer),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let filler_peer = SecretKey::generate().public().to_string();
+        for i in 0..48 {
+            handler
+                .handle_message(
+                    SyncMessage::FolderCreated {
+                        path: format!("Filler_{i:02}"),
+                    },
+                    Some(&filler_peer),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            crate::storage::blob_tracker::list_virtual_folders(&db)
+                .unwrap()
+                .len(),
+            498
+        );
+
+        // A 5-segment path from a fresh peer would bring total to 503 > 500 and must be rejected atomically
+        handler
+            .handle_message(
+                SyncMessage::FolderCreated {
+                    path: "Overflow/L2/L3/L4/L5".to_string(),
+                },
+                Some(&peer_b),
+            )
+            .await
+            .unwrap();
+        let final_folders = crate::storage::blob_tracker::list_virtual_folders(&db).unwrap();
+        assert_eq!(
+            final_folders.len(),
+            498,
+            "multi-segment FolderCreated exceeding 500 global cap must be rejected atomically"
+        );
+        assert!(!final_folders.contains(&"Overflow".to_string()));
     }
 
     #[tokio::test]

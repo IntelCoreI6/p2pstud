@@ -567,6 +567,12 @@ const MIGRATIONS: &[&str] = &[
 
     COMMIT;
     "#,
+    // Migration 0026 — Track owner_node_id on virtual_folders for remote ownership & per-peer quotas
+    r#"
+    ALTER TABLE virtual_folders ADD COLUMN owner_node_id TEXT;
+    CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner
+        ON virtual_folders(owner_node_id);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
@@ -577,8 +583,25 @@ fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
     if current_ver < MIGRATIONS.len() {
         let pending = &MIGRATIONS[current_ver..];
         for (i, sql) in pending.iter().enumerate() {
-            tracing::info!("Running DB migration {}", current_ver + i + 1);
-            conn.execute_batch(sql)?;
+            let migration_num = current_ver + i + 1;
+            tracing::info!("Running DB migration {}", migration_num);
+            if migration_num == 26 {
+                let has_owner_col: bool = conn
+                    .prepare("PRAGMA table_info(virtual_folders)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .any(|col| col == "owner_node_id");
+                if !has_owner_col {
+                    conn.execute_batch(
+                        "ALTER TABLE virtual_folders ADD COLUMN owner_node_id TEXT;",
+                    )?;
+                }
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner ON virtual_folders(owner_node_id);",
+                )?;
+            } else {
+                conn.execute_batch(sql)?;
+            }
         }
         let new_version = MIGRATIONS.len() as i64;
         conn.execute_batch(&format!("PRAGMA user_version = {new_version}"))?;
@@ -772,6 +795,26 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
                     if canon != owner {
                         let _ = conn.execute(
                             "UPDATE deleted_blobs SET owner_node_id = ?1 WHERE owner_node_id = ?2",
+                            rusqlite::params![canon, owner],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. virtual_folders.owner_node_id
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT owner_node_id FROM virtual_folders WHERE owner_node_id IS NOT NULL AND owner_node_id != ''",
+    ) {
+        if let Ok(owners) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            let list: Vec<String> = owners.filter_map(|r| r.ok()).collect();
+            for owner in list {
+                if let Ok(id) = owner.trim().parse::<iroh::EndpointId>() {
+                    let canon = id.to_string();
+                    if canon != owner {
+                        let _ = conn.execute(
+                            "UPDATE virtual_folders SET owner_node_id = ?1 WHERE owner_node_id = ?2",
                             rusqlite::params![canon, owner],
                         );
                     }
@@ -1261,8 +1304,24 @@ impl Database {
             total_bytes_transferred += file.size_bytes.max(0) as u64;
         }
 
-        // Also copy virtual folder structure from source to target
-        if let Ok(mut folder_stmt) = source_conn.prepare("SELECT path FROM virtual_folders") {
+        // Also copy virtual folder structure from source to target, preserving owner_node_id
+        if let Ok(mut folder_stmt) = source_conn.prepare("SELECT path, owner_node_id FROM virtual_folders") {
+            if let Ok(folder_rows) = folder_stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            }) {
+                for (folder, owner_opt) in folder_rows.flatten() {
+                    let canon_owner = owner_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(to_canonical_node_id);
+                    let _ = target_conn.execute(
+                        "INSERT OR IGNORE INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                        params![&folder, now, canon_owner],
+                    );
+                }
+            }
+        } else if let Ok(mut folder_stmt) = source_conn.prepare("SELECT path FROM virtual_folders") {
             if let Ok(folder_rows) = folder_stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for folder in folder_rows.flatten() {
                     let _ = target_conn.execute(
@@ -1568,6 +1627,50 @@ mod tests {
         db.delete_network_database("course-cs-2026").unwrap();
         let dbs_after = db.list_network_databases().unwrap();
         assert!(dbs_after.iter().all(|d| d.network_secret != "course-cs-2026"));
+    }
+
+    #[test]
+    fn test_transfer_files_preserves_virtual_folder_owner_node_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let folder_owner = iroh::SecretKey::generate().public().to_string();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params!["Course/Lectures", 1_700_000_000i64, &folder_owner],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, NULL)",
+                params!["LegacyFolder", 1_700_000_000i64],
+            )
+            .unwrap();
+        }
+
+        db.switch_network("target-net").unwrap();
+        db.transfer_files_to_network("", "target-net", "my_node_id")
+            .unwrap();
+
+        let conn = db.lock();
+        let preserved_owner: Option<String> = conn
+            .query_row(
+                "SELECT owner_node_id FROM virtual_folders WHERE path = 'Course/Lectures'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_owner.as_deref(), Some(folder_owner.as_str()));
+
+        let legacy_owner: Option<String> = conn
+            .query_row(
+                "SELECT owner_node_id FROM virtual_folders WHERE path = 'LegacyFolder'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_owner, None);
     }
 
     fn explain_query_plan(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
