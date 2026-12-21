@@ -145,6 +145,9 @@ describe('PdfViewer Accessibility', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Algorithms Midterm Review')).toBeInTheDocument();
+      const canvas = container.querySelector('canvas');
+      expect(canvas).not.toBeNull();
+      expect(canvas).toHaveAttribute('aria-hidden', 'true');
     });
 
     expect(mockPage.getTextContent).toHaveBeenCalledTimes(1);
