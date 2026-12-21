@@ -19,7 +19,7 @@ trigger: always_on
 - Never send UDP/TCP diagnostic probes to suspicious or non-standard ports (v0.1.21 port `12345` NetBus IDS incident — use standard DNS `1.1.1.1:53` or HTTPS `443`).
 - Suppress subnet UDP broadcasts (`255.255.255.255:27888`) on Campus SSIDs (`eduroam`, `kuleuven`, `campus`, `kotnet`, `student`, `associatie`); force `AddrFilter::relay_only()` and TLS 443 relay fallback (`https://euc1-1.relay.n0.iroh.link/`).
 
-## 4. Public Safety Invariants (v0.1.51–v0.1.58)
+## 4. Public Safety Invariants (`v0.1.51`–`v0.1.66`)
 - **Least-privilege Tauri capabilities:** Never re-add raw `shell:default` or `fs:default` to `src-tauri/capabilities/default.json`.
 - **Materialized file safety:** Attach Windows Mark-of-the-Web (`Zone.Identifier` ZoneId=3) on export/download/open; reject RTLO/Bidi characters (`U+202A`–`U+202E`, `U+2066`–`U+2069`); block direct execution of executables, macros, web code, and magic-byte masqueraded binaries (`MZ`, ELF, Mach-O).
 - **Zero-trust & content defense:** Preserve `auto_host_public_files` guard (no blind public auto-fill), local `blocked_blobs` blocklist + physical disk wipe, lossless JPEG/PNG EXIF stripping (`metadata_stripper.rs`), ZIP bomb guards (10k entries, >100:1 ratio, `.take()` bounds), and strict CSP in `tauri.conf.json`.
