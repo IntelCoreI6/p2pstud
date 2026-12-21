@@ -4171,7 +4171,7 @@ dependencies = [
 
 [[package]]
 name = "p2pstud-tauri"
-version = "0.1.66"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
