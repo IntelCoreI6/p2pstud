@@ -187,28 +187,25 @@ describe('Accessible Names Across Views', () => {
   it('NetworkSettings exposes accessible names for all inputs, select, and icon buttons across sections', async () => {
     render(<NetworkSettings />);
 
-    // Overview section (default)
+    // Overview & Campus
     expect(screen.getByLabelText(/Wi-Fi SSID Name/i)).toBeInTheDocument();
     const profileSelect = screen.getByLabelText(/Network Profile for SSID Rule/i);
     expect(profileSelect.tagName).toBe('SELECT');
     expect(await screen.findByRole('button', { name: /Delete rule for eduroam/i })).toBeInTheDocument();
 
-    // Peers section
-    fireEvent.click(screen.getByRole('tab', { name: /Peers & Identity/i }));
+    // Peers & Identity
     expect(screen.getByLabelText(/Public Node ID/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Complete Node Ticket/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Peer \/ Anchor Ticket or Node ID/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Relay URL \(Optional for raw Node ID\)/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Refresh Peers/i })).toBeInTheDocument();
 
-    // Workspaces section
-    fireEvent.click(screen.getByRole('tab', { name: /Workspaces/i }));
+    // Workspaces
     expect(screen.getByRole('button', { name: /Refresh database list/i })).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: /Transfer Files/i }));
     expect(screen.getByLabelText(/Destination Network Passphrase/i)).toBeInTheDocument();
 
-    // Security section
-    fireEvent.click(screen.getByRole('tab', { name: /Security & Relay/i }));
+    // Security & Relay
     expect(screen.getByLabelText(/Network Secret Passphrase/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Show passphrase/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/Relay Server URL/i)).toBeInTheDocument();
