@@ -3955,7 +3955,7 @@ mod tests {
             _p: *mut c_void,
             x: *mut c_void,
         ) -> c_int {
-            if mask == rusqlite::ffi::SQLITE_TRACE_STMT as u32 && !ctx.is_null() && !x.is_null() {
+            if mask == rusqlite::ffi::SQLITE_TRACE_STMT && !ctx.is_null() && !x.is_null() {
                 let log = &mut *(ctx as *mut Vec<String>);
                 let sql = CStr::from_ptr(x as *const c_char)
                     .to_string_lossy()
@@ -3973,7 +3973,7 @@ mod tests {
             unsafe {
                 rusqlite::ffi::sqlite3_trace_v2(
                     conn.handle(),
-                    rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                    rusqlite::ffi::SQLITE_TRACE_STMT,
                     Some(trace_cb),
                     log_ptr as *mut c_void,
                 );

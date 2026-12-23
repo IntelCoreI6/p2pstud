@@ -1,0 +1,458 @@
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import App from '../App';
+import { FileTree } from '../components/Explorer/FileTree';
+import { setupTauriMock, MockBlobRecord } from './test-utils/tauriMock';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(),
+}));
+
+function createFileWithBytes(name: string, content: string, type = 'application/octet-stream'): File {
+  const file = new File([content], name, { type });
+  const encoded = new TextEncoder().encode(content);
+  Object.defineProperty(file, 'arrayBuffer', {
+    value: async () =>
+      encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength),
+  });
+  return file;
+}
+
+const FOLDER_FILES: MockBlobRecord[] = [
+  {
+    hash: '1'.repeat(64),
+    name: 'CS101/lecture1.pdf',
+    size_bytes: 2048,
+    last_accessed_at: 1700000000,
+    is_pinned: false,
+    owner_node_id: 'a'.repeat(64),
+    is_cached: true,
+    is_quarantined: false,
+  },
+];
+
+describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  describe('handleTriggerUpload and handleUploadSelectedFiles', () => {
+    it('uploads files selected from native pick_files_dialog via upload_file_path', async () => {
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          pick_files_dialog: () => [
+            { path: '/tmp/syllabus.pdf', name: 'syllabus.pdf', size_bytes: 4096 },
+          ],
+          upload_file_path: () => 'hash-syllabus',
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      fireEvent.click(screen.getAllByRole('button', { name: /Upload File/i })[0]);
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('upload_file_path', {
+          filePath: '/tmp/syllabus.pdf',
+          targetName: 'syllabus.pdf',
+        });
+      });
+
+      expect(invokeMock).toHaveBeenCalledWith('pick_files_dialog');
+    });
+
+    it('falls back to clicking the hidden file input when pick_files_dialog fails', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      setupTauriMock({
+        handlers: {
+          pick_files_dialog: () => Promise.reject(new Error('Dialog unavailable')),
+        },
+      });
+
+      const { container } = render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      const fileInputs = container.querySelectorAll('input[type="file"]');
+      const fileInput = fileInputs[0] as HTMLInputElement;
+      const clickSpy = vi.spyOn(fileInput, 'click').mockImplementation(() => {});
+
+      fireEvent.click(screen.getAllByRole('button', { name: /Upload File/i })[0]);
+
+      await waitFor(() => {
+        expect(clickSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it('intercepts .zip files from pick_files_dialog into ZipImportModal without immediate upload', async () => {
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          pick_files_dialog: () => [
+            { path: '/tmp/course-pack.zip', name: 'course-pack.zip', size_bytes: 10240 },
+          ],
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      fireEvent.click(screen.getAllByRole('button', { name: /Upload File/i })[0]);
+
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      expect(screen.getAllByText('course-pack.zip').length).toBeGreaterThanOrEqual(1);
+      expect(invokeMock).not.toHaveBeenCalledWith('upload_file_path', expect.anything());
+      expect(invokeMock).not.toHaveBeenCalledWith('import_zip_file', expect.anything());
+    });
+  });
+
+  describe('handleUploadFiles and FileTree drag-and-drop dispatch', () => {
+    it('FileTree dispatches dropped files to onUploadFiles and ignores empty drops', () => {
+      const onUploadFiles = vi.fn();
+      const droppedFile = createFileWithBytes('dropped.pdf', 'pdf-bytes', 'application/pdf');
+
+      render(
+        <FileTree
+          files={[]}
+          onSelectFile={vi.fn()}
+          onNavigateFolder={vi.fn()}
+          onPin={vi.fn()}
+          onUnpin={vi.fn()}
+          onDownload={vi.fn()}
+          onPreview={vi.fn()}
+          onUploadFiles={onUploadFiles}
+        />
+      );
+
+      const dropTarget = screen.getByText('Shared Workspace is Empty');
+      fireEvent.dragOver(dropTarget);
+      fireEvent.drop(dropTarget, {
+        dataTransfer: { files: [droppedFile] },
+      });
+
+      expect(onUploadFiles).toHaveBeenCalledTimes(1);
+      expect(onUploadFiles).toHaveBeenCalledWith([droppedFile]);
+
+      fireEvent.drop(dropTarget, {
+        dataTransfer: { files: [] },
+      });
+      expect(onUploadFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('uploads byte-based files dropped onto FileTree via upload_file_bytes', async () => {
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          upload_file_bytes: () => 'hash-bytes',
+        },
+      });
+
+      render(<App />);
+      const dropTarget = await screen.findByText('Shared Workspace is Empty');
+      const file = createFileWithBytes('summary.md', '# Hello', 'text/markdown');
+
+      fireEvent.drop(dropTarget, {
+        dataTransfer: { files: [file] },
+      });
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('upload_file_bytes', {
+          name: 'summary.md',
+          data: Array.from(new TextEncoder().encode('# Hello')),
+        });
+      });
+    });
+
+    it('uploads path-backed files from fallback input via upload_file_path', async () => {
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          upload_file_path: () => 'hash-path',
+        },
+      });
+
+      const { container } = render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      const file = createFileWithBytes('slides.pdf', 'pdf-data', 'application/pdf');
+      Object.defineProperty(file, 'path', { value: '/home/student/slides.pdf' });
+
+      const fileInput = container.querySelectorAll('input[type="file"]')[0] as HTMLInputElement;
+      fireEvent.change(fileInput, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('upload_file_path', {
+          filePath: '/home/student/slides.pdf',
+          targetName: 'slides.pdf',
+        });
+      });
+    });
+  });
+
+  describe('handleExecuteZipUnpack and handleExecuteUploadAsZip', () => {
+    it('unpacks path-based ZIP via import_zip_file and shows summary toast including skipped errors', async () => {
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          pick_zip_dialog: () => ({
+            path: '/tmp/lectures.zip',
+            name: 'lectures.zip',
+            size_bytes: 2_097_152,
+          }),
+          import_zip_file: () => ({
+            files_imported: 4,
+            total_bytes: 1_048_576,
+            errors: ['bad.exe: quarantined'],
+          }),
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      fireEvent.click(screen.getByRole('button', { name: /Import ZIP/i }));
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+
+      fireEvent.click(
+        screen.getByRole('button', { name: /Unpack & Import All Files into Folder/i })
+      );
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('import_zip_file', {
+          filePath: '/tmp/lectures.zip',
+          targetFolder: null,
+        });
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Successfully imported 4 file\(s\) \(1\.00 MB\) from lectures\.zip\./i)
+        ).toBeInTheDocument();
+        expect(screen.getByText(/1 file\(s\) skipped:/i)).toBeInTheDocument();
+      });
+    });
+
+    it('unpacks byte-based dropped ZIP via import_zip_bytes and alerts on unpack error', async () => {
+      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          import_zip_bytes: () => Promise.reject(new Error('Corrupt archive')),
+        },
+      });
+
+      render(<App />);
+      const dropTarget = await screen.findByText('Shared Workspace is Empty');
+      const zipFile = createFileWithBytes('broken.zip', 'PK-bad', 'application/zip');
+
+      fireEvent.drop(dropTarget, {
+        dataTransfer: { files: [zipFile] },
+      });
+
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole('button', { name: /Unpack & Import All Files into Folder/i })
+      );
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('import_zip_bytes', {
+          data: Array.from(new TextEncoder().encode('PK-bad')),
+          targetFolder: null,
+        });
+      });
+
+      await waitFor(() => {
+        expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('ZIP import failed'));
+      });
+    });
+
+    it('uploads intercepted ZIP as single archive via upload_file_path or upload_file_bytes', async () => {
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          upload_file_bytes: () => 'hash-zip-bytes',
+        },
+      });
+
+      render(<App />);
+      const dropTarget = await screen.findByText('Shared Workspace is Empty');
+      const zipFile = createFileWithBytes('bundle.zip', 'PK-data', 'application/zip');
+
+      fireEvent.drop(dropTarget, {
+        dataTransfer: { files: [zipFile] },
+      });
+
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole('button', { name: /Upload as Single Compressed \.zip File/i })
+      );
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('upload_file_bytes', {
+          name: 'bundle.zip',
+          data: Array.from(new TextEncoder().encode('PK-data')),
+        });
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText('Uploaded archive "bundle.zip" as single file.')
+        ).toBeInTheDocument();
+      });
+    });
+  });
+
+  describe('handleExportFolderZip preflight, progress, and listener cleanup', () => {
+    it('alerts and aborts when preflight reports an empty folder', async () => {
+      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+      const { invokeMock } = setupTauriMock({
+        files: FOLDER_FILES,
+        handlers: {
+          export_folder_zip_preflight: () => ({
+            locally_available: 0,
+            needs_download: 0,
+            total_size_bytes: 0,
+          }),
+        },
+      });
+
+      render(<App />);
+      const menuBtn = await screen.findByRole('button', { name: 'Actions for CS101' });
+      fireEvent.click(menuBtn);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
+
+      await waitFor(() => {
+        expect(alertSpy).toHaveBeenCalledWith('Folder "CS101" contains no files to export.');
+      });
+      expect(invokeMock).not.toHaveBeenCalledWith('pick_folder_export_save_dialog', expect.anything());
+      expect(invokeMock).not.toHaveBeenCalledWith('export_folder_zip', expect.anything());
+    });
+
+    it('aborts export when user rejects needs_download confirmation prompt', async () => {
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+      const { invokeMock } = setupTauriMock({
+        files: FOLDER_FILES,
+        handlers: {
+          export_folder_zip_preflight: () => ({
+            locally_available: 1,
+            needs_download: 2,
+            total_size_bytes: 8192,
+          }),
+        },
+      });
+
+      render(<App />);
+      const menuBtn = await screen.findByRole('button', { name: 'Actions for CS101' });
+      fireEvent.click(menuBtn);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
+
+      await waitFor(() => {
+        expect(confirmSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(confirmSpy.mock.calls[0][0]).toContain('2 file(s) must be downloaded from swarm peers');
+      expect(invokeMock).not.toHaveBeenCalledWith('pick_folder_export_save_dialog', expect.anything());
+      expect(invokeMock).not.toHaveBeenCalledWith('export_folder_zip', expect.anything());
+    });
+
+    it('updates toast on export-progress events and cleans up listener on success', async () => {
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+      let resolveExport!: () => void;
+      const exportPromise = new Promise<void>((resolve) => {
+        resolveExport = resolve;
+      });
+
+      const { invokeMock, emitEvent, listeners } = setupTauriMock({
+        files: FOLDER_FILES,
+        handlers: {
+          export_folder_zip_preflight: () => ({
+            locally_available: 1,
+            needs_download: 2,
+            total_size_bytes: 8192,
+          }),
+          pick_folder_export_save_dialog: () => '/tmp/CS101_export.zip',
+          export_folder_zip: () => exportPromise,
+        },
+      });
+
+      render(<App />);
+      const menuBtn = await screen.findByRole('button', { name: 'Actions for CS101' });
+      fireEvent.click(menuBtn);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('export_folder_zip', {
+          virtualPath: 'CS101',
+          destPath: '/tmp/CS101_export.zip',
+        });
+      });
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(listeners.get('export-progress')?.size).toBe(1);
+
+      await emitEvent('export-progress', { done: 2, total: 3 });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText('Exporting "CS101" to ZIP archive... (2/3)')
+        ).toBeInTheDocument();
+      });
+
+      resolveExport();
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Successfully exported folder to:/i)
+        ).toBeInTheDocument();
+      });
+
+      expect(listeners.get('export-progress')?.size ?? 0).toBe(0);
+    });
+
+    it('cleans up export-progress listener and alerts when export_folder_zip fails', async () => {
+      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let rejectExport!: (err: Error) => void;
+      const exportPromise = new Promise<void>((_, reject) => {
+        rejectExport = reject;
+      });
+
+      const { invokeMock, listeners } = setupTauriMock({
+        files: FOLDER_FILES,
+        handlers: {
+          export_folder_zip_preflight: () => ({
+            locally_available: 1,
+            needs_download: 0,
+            total_size_bytes: 2048,
+          }),
+          pick_folder_export_save_dialog: () => '/tmp/CS101_export.zip',
+          export_folder_zip: () => exportPromise,
+        },
+      });
+
+      render(<App />);
+      const menuBtn = await screen.findByRole('button', { name: 'Actions for CS101' });
+      fireEvent.click(menuBtn);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('export_folder_zip', {
+          virtualPath: 'CS101',
+          destPath: '/tmp/CS101_export.zip',
+        });
+      });
+      expect(listeners.get('export-progress')?.size).toBe(1);
+
+      rejectExport(new Error('Disk write error'));
+
+      await waitFor(() => {
+        expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('Folder export failed'));
+      });
+      expect(errorSpy).toHaveBeenCalled();
+      expect(listeners.get('export-progress')?.size ?? 0).toBe(0);
+    });
+  });
+});

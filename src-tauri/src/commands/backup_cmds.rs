@@ -234,7 +234,7 @@ pub(crate) async fn restore_app_backup_impl(
             .map_err(|e| sanitize_ipc_error("Read backup ZIP archive", e))?;
 
         let mut found_db = false;
-        let mut staging_tmp: Option<tempfile::NamedTempFile> = None;
+        let mut staging_tmp: Option<tempfile::TempPath> = None;
         let mut key_bytes: Option<Zeroizing<Vec<u8>>> = None;
 
         const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
@@ -301,7 +301,8 @@ pub(crate) async fn restore_app_backup_impl(
                     .flush()
                     .and_then(|_| tmp.as_file().sync_all())
                     .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
-                staging_tmp = Some(tmp);
+                // Close the write handle before opening with SQLite to avoid Windows sharing violations.
+                staging_tmp = Some(tmp.into_temp_path());
             } else if entry_name == "iroh_secret.key" {
                 if key_bytes.is_some() {
                     return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
@@ -384,7 +385,7 @@ pub(crate) async fn restore_app_backup_impl(
         {
             // Verify SQLite integrity of restored database before applying
             {
-                let staging_conn = rusqlite::Connection::open(staging_tmp.path())
+                let staging_conn = rusqlite::Connection::open(&staging_tmp)
                     .map_err(|e| sanitize_ipc_error("Open restored SQLite database", e))?;
                 let integrity: String = staging_conn
                     .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -438,6 +439,7 @@ pub(crate) async fn restore_app_backup_impl(
             key_data.zeroize();
             write_res.map_err(|e| sanitize_ipc_error("Write restored identity key", e))?;
             tmp_key
+                .into_temp_path()
                 .persist(&current_key_path)
                 .map_err(|e| sanitize_ipc_error("Install restored identity key", e.error))?;
             #[cfg(unix)]
@@ -1146,10 +1148,8 @@ impl Sha256Hasher {
             self.pending.push(0x00);
         }
         self.pending.extend_from_slice(&(self.total_bytes.saturating_mul(8)).to_be_bytes());
-        for chunk in self.pending.chunks_exact(64) {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            Self::compress(&mut self.h, &block);
+        for chunk in self.pending.as_chunks::<64>().0 {
+            Self::compress(&mut self.h, chunk);
         }
         self.h.iter().map(|v| format!("{v:08X}")).collect()
     }
@@ -1544,7 +1544,7 @@ pub(crate) async fn download_app_update_impl(
     let updates_dir = data_dir.join("updates");
     let data_cap = crate::storage::path_utils::open_contained_dir(data_dir)
         .map_err(|e| sanitize_ipc_error("Create app data directory", e))?;
-    if crate::storage::path_utils::is_symlink_or_reparse_point(&updates_dir) {
+    if crate::storage::path_utils::is_symlink_or_junction(&updates_dir) {
         return Err("Security restriction: updates directory must not be a symlink or reparse point.".to_string());
     }
     let mut dir_builder = cap_std::fs::DirBuilder::new();
@@ -1569,8 +1569,8 @@ pub(crate) async fn download_app_update_impl(
     let staging_name = format!("{asset_name}.part");
     let dest_path = updates_dir.join(&asset_name);
     let staging_path = updates_dir.join(&staging_name);
-    if crate::storage::path_utils::is_symlink_or_reparse_point(&dest_path)
-        || crate::storage::path_utils::is_symlink_or_reparse_point(&staging_path)
+    if crate::storage::path_utils::is_symlink_or_junction(&dest_path)
+        || crate::storage::path_utils::is_symlink_or_junction(&staging_path)
     {
         return Err("Security restriction: updater target path must not be a symlink or reparse point.".to_string());
     }

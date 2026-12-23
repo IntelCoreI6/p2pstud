@@ -80,7 +80,9 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
             .and_then(|_| tmp_file.as_file().sync_all())
             .with_context(|| format!("writing secret key to {}", tmp_file.path().display()))?;
 
-        match tmp_file.persist_noclobber(&key_path) {
+        // Close the file handle before persisting so Windows does not contend with an open handle.
+        let tmp_path = tmp_file.into_temp_path();
+        match tmp_path.persist_noclobber(&key_path) {
             Ok(_) => {
                 #[cfg(unix)]
                 if let Ok(dir) = std::fs::File::open(data_dir) {
@@ -169,7 +171,7 @@ pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()
         .context("cannot determine current user SID/name for file ACL restriction")?;
 
     // Remove inherited permissions and grant current user full control only.
-    let status = Command::new(&icacls_exe)
+    let output = Command::new(&icacls_exe)
         .args([
             path_str.as_ref(),
             "/inheritance:r", // remove inherited ACEs
@@ -177,11 +179,18 @@ pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()
             &format!("{principal}:(F)"),
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .output()
         .context("running icacls to restrict secret key permissions")?;
 
-    if !status.success() {
-        anyhow::bail!("icacls failed with status {status}");
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "icacls failed with status {} (stdout: {}, stderr: {})",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        );
     }
     Ok(())
 }

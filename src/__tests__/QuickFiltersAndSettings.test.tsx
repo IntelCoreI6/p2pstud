@@ -150,27 +150,21 @@ describe('Quick Filters & Unified Settings (mounted App)', () => {
     expect(saved[0].extensions).toEqual(['.py', '.ipynb']);
   });
 
-  it('renders and switches across all 4 unified settings tabs in App', async () => {
+  it('opens the unified Settings workbench from the single sidebar Settings link with all five sections', async () => {
     setupTauriMock({ files: WORKSPACE_FILES });
     render(<App />);
 
     await screen.findByText('chapter1.pdf');
 
-    // Tab 1: Cache & Quota (sidebar button)
-    fireEvent.click(screen.getByTitle('Configure cache limits and eviction rules'));
+    // Single Settings link in sidebar Configuration area
+    fireEvent.click(screen.getByRole('button', { name: /^Settings$/i }));
+
     expect(await screen.findByText('Host-to-Play Cache Allocation')).toBeInTheDocument();
-
-    // Tab 2: Bandwidth & Battery
-    fireEvent.click(screen.getByTitle('Configure download/upload caps and battery eco mode'));
-    expect(await screen.findByText('Live Swarm Bandwidth')).toBeInTheDocument();
-
-    // Tab 3: Network & Stealth
-    fireEvent.click(screen.getByTitle('Manage Wi-Fi network stealth and swarm peers'));
-    expect(await screen.findByText('Network Profiles & Campus Stealth')).toBeInTheDocument();
-
-    // Tab 4: Backups & Updates
-    fireEvent.click(screen.getByTitle('Snapshot backups, restore, and update manager'));
-    expect(await screen.findByText('Software Updates')).toBeInTheDocument();
+    expect(screen.getByText('Live Swarm Bandwidth')).toBeInTheDocument();
+    expect(screen.getByText('Network Profiles & Campus Stealth')).toBeInTheDocument();
+    expect(screen.getByText('Network Databases & Workspaces')).toBeInTheDocument();
+    expect(screen.getByText('Software Updates')).toBeInTheDocument();
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
   });
 
   describe('Custom Quick Filter Keyboard Accessibility', () => {

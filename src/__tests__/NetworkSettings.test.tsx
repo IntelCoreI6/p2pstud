@@ -63,27 +63,20 @@ describe('NetworkSettings workflows', () => {
     vi.restoreAllMocks();
   });
 
-  it('navigates across all four network sections and cleans up listener on unmount', async () => {
-    const user = userEvent.setup();
+  it('renders all modular network cards without nested sub-tabs and cleans up listener on unmount', async () => {
     const { unmount } = render(<NetworkSettings />);
 
-    // Default section is Overview & Campus
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
     expect(screen.getByText(/Network Profiles & Campus Stealth/i)).toBeInTheDocument();
+    expect(screen.getByText(/Your Swarm Identity/i)).toBeInTheDocument();
+    expect(screen.getByText(/Automated Swarm Rendezvous/i)).toBeInTheDocument();
+    expect(screen.getByText(/Network Databases & Workspaces/i)).toBeInTheDocument();
+    expect(screen.getByText(/P2P Network Passphrase \/ Swarm Secret/i)).toBeInTheDocument();
+    expect(screen.getByText(/Encrypted Swarm Relay/i)).toBeInTheDocument();
 
     await waitFor(() => {
       expect(harness.listenerCount('iroh-node-ready')).toBe(1);
     });
-
-    await user.click(screen.getByRole('tab', { name: /Peers & Identity/i }));
-    expect(screen.getByText(/Your Swarm Identity/i)).toBeInTheDocument();
-    expect(screen.getByText(/Automated Swarm Rendezvous/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
-    expect(screen.getByText(/Network Databases & Workspaces/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole('tab', { name: /Security & Relay/i }));
-    expect(screen.getByText(/P2P Network Passphrase \/ Swarm Secret/i)).toBeInTheDocument();
-    expect(screen.getByText(/Encrypted Swarm Relay/i)).toBeInTheDocument();
 
     unmount();
     expect(harness.listenerCount('iroh-node-ready')).toBe(0);
@@ -138,7 +131,6 @@ describe('NetworkSettings workflows', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
-    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
 
     await waitFor(() => {
       expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
@@ -169,7 +161,6 @@ describe('NetworkSettings workflows', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
-    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
 
     await waitFor(() => {
       expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
@@ -215,7 +206,6 @@ describe('NetworkSettings workflows', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
-    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
 
     await waitFor(() => {
       expect(screen.getByText('Default Open Network')).toBeInTheDocument();

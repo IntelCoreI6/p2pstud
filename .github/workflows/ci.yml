@@ -20,6 +20,9 @@ on:
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
+env:
+  CARGO_INCREMENTAL: 0
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -109,10 +112,16 @@ jobs:
         run: npm run build
 
   rust:
-    name: Rust Workspace Check
+    name: Rust Workspace Test (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.os == 'ubuntu-22.04' && '-C link-arg=-fuse-ld=lld' || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,16 +136,49 @@ jobs:
         with:
           workspaces: 'src-tauri -> target'
 
+      - name: Cache Linux apt packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/apt-cache
+          key: apt-cache-ci-ubuntu-22.04-v1
+          restore-keys: |
+            apt-cache-ci-ubuntu-22.04-
+
       - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
+          APT_CACHE_DIR="${{ runner.temp }}/apt-cache"
+          mkdir -p "$APT_CACHE_DIR/partial"
+          chmod -R a+rwx "$APT_CACHE_DIR"
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$APT_CACHE_DIR" \
+            -o APT::Keep-Downloaded-Packages=true \
+            lld libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo rm -f "$APT_CACHE_DIR/lock"
+          sudo chmod -R a+rX "$APT_CACHE_DIR"
 
-      - name: Check Rust workspace with locked Cargo.lock
-        run: cargo check --locked --workspace
-
-      - name: Install Rust dependency audit tool
+      - name: Install Rust dependency audit tool (Linux only)
+        if: runner.os == 'Linux'
         run: cargo install --locked cargo-audit --version 0.23.0
 
-      - name: Audit Rust dependencies for RustSec advisories
+      - name: Audit Rust dependencies for RustSec advisories (Linux only)
+        if: runner.os == 'Linux'
         run: cargo audit
+
+      - name: Run Rust unit and loopback integration tests
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --locked --workspace --features integration --config 'profile.test.package."*".opt-level=1' 2>&1 | tee cargo-test.log
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            summary=$(grep -E "FAILED|panicked at|thread '.*' panicked|error\[|error:|process didn't exit successfully|test result: FAILED" cargo-test.log | tail -n 40 | tr '\r\n' ' ' | cut -c1-3500)
+            echo "::error title=Cargo Test Failure (${RUNNER_OS})::${summary}"
+            tail_out=$(tail -n 40 cargo-test.log | tr '\r\n' ' ' | cut -c1-3500)
+            echo "::error title=Cargo Test Tail (${RUNNER_OS})::${tail_out}"
+            exit "$rc"
+          fi

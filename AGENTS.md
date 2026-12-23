@@ -6,7 +6,7 @@
 - `.agents/rules/00-core-invariants.md` — Always-on context exclusions, versioning, Campus Stealth, and Public Safety invariants.
 - `.agents/rules/rust-backend.md` — Scoped rules for `src-tauri/**`.
 - `.agents/rules/frontend-react.md` — Scoped rules for `src/**`.
-- `.agents/skills/verify-and-bump/SKILL.md` — Full build/test verification, 3-manifest patch version bump, and doc updates (`/verify-and-bump`).
+- `.agents/skills/verify-and-bump/SKILL.md` — Full build/test verification, lockstep 3-manifest + lockfile patch version bump, and doc updates (`/verify-and-bump`).
 - `.agents/skills/scoped-audit/SKILL.md` — 3-thread security audit skill referencing `AUDIT_PROMPT.md` (`/scoped-audit`).
 - `AGENT_PLAN.md` — Live status, test baseline, and prioritized next tasks.
 - `REQUIREMENTS.md` — Living requirements specification (`R1–R25`).
@@ -20,10 +20,11 @@
 2. Run `cargo check --workspace` if modifying Rust code to establish baseline compiler state.
 3. Spawn parallel subagents only for independent file-ownership scopes (see table below).
 4. After subagents finish, run verification gates:
+   - `cargo check --locked --workspace`
    - `cargo clippy --workspace --all-targets -- -D warnings`
    - `cargo test --workspace`
    - `npm run test -- --run && npm run build`
-5. If changes fix a bug/regression, bump the patch version (`x.x.Z`) in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
+5. If changes fix a bug/regression, bump the patch version (`x.x.Z`) in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`, and refresh `Cargo.lock` (`cargo update --workspace --offline`) and `package-lock.json` (`npm install --package-lock-only`).
 6. Update `AGENT_PLAN.md` live status, add a `CHANGELOG.md` entry, and commit.
 
 ---

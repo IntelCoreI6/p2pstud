@@ -12,6 +12,8 @@ trigger: always_on
   - `package.json`
   - `src-tauri/Cargo.toml`
   - `src-tauri/tauri.conf.json`
+  - `Cargo.lock` (refresh via `cargo update --workspace --offline`)
+  - `package-lock.json` (refresh via `npm install --package-lock-only`)
 - Docs-only or agent-config-only changes do **not** bump the version.
 
 ## 3. Campus Stealth & Anti-IDS Invariants
